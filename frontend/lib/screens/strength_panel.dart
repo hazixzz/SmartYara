@@ -43,6 +43,7 @@ class StrengthPanel extends StatelessWidget {
         'verified_family' => _green,
         'verified_other_family' => Colors.orangeAccent,
         'malicious_unattributed' => Colors.amberAccent,
+        'known_benign' => Colors.redAccent,
         'not_applicable' => Colors.white38,
         _ => Colors.white54,
       };

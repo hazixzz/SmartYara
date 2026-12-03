@@ -99,6 +99,10 @@ def test_string_classification():
         "CreateRemoteThread": "api_name", "hello world": "generic_text",
         "restore-files@protonmail.example": "email",
     }
+    cases.update({   # extensions that are also TLDs
+        "example.com": "domain", "update.microsoft-cdn.com": "domain", "command.com": "file_name",
+        "cdn.evil.zip": "domain", "payload.zip": "file_name", "loader.py": "file_name",
+    })
     for value, kind in cases.items():
         assert classify.classify_string(value) == kind, (value, classify.classify_string(value))
 
@@ -140,6 +144,52 @@ def test_ti_provider_down_and_no_key():
     assert any("no ABUSECH_AUTH_KEY" in n for n in v["notes"])
     off = run(ti.lookup_strings(["off.top"], cfg(enabled=False)))
     assert "TI_ENABLED=false" in off["off.top"]["notes"][0]
+
+def _otx_and_errors(request: httpx.Request) -> httpx.Response:
+    """OTX answers like the real API; abuse.ch rejects the key or rate-limits."""
+    CALLS.append(str(request.url))
+    host, path = request.url.host, request.url.path
+    if host == "otx.alienvault.com":
+        if "example.com" in path:     # real OTX: 50 pulses, but whitelisted
+            return httpx.Response(200, json={
+                "validation": [{"source": "whitelist", "name": "Whitelisted domain",
+                                "message": "Whitelisted domain example.com"}],
+                "false_positive": [], "pulse_info": {"count": 50, "pulses": [
+                    {"malware_families": [{"display_name": "njRAT"}]}]}})
+        if "bad-c2.top" in path:
+            return httpx.Response(200, json={"validation": [], "false_positive": [],
+                                             "pulse_info": {"count": 1, "pulses": [
+                                                 {"malware_families": [{"display_name": "AsyncRAT"}]}]}})
+        return httpx.Response(200, json={"validation": [], "pulse_info": {"count": 0, "pulses": []}})
+    if host == "mb-api.abuse.ch":      # bad key: HTTP 403 + unknown_auth_key
+        return httpx.Response(403, json={"query_status": "unknown_auth_key"})
+    if host == "threatfox-api.abuse.ch":
+        return httpx.Response(429, text="slow down")
+    return httpx.Response(200, json={"query_status": "illegal_host"})   # URLhaus
+
+def test_otx_whitelist_and_rejected_keys_are_not_cached():
+    c = cfg(otx_key="test-otx-key", db_path=os.path.join(TMP, "otx_test.db"))
+    ti.httpx.AsyncClient = type("C", (_RealClient,), {"__init__": lambda self, *a, **kw:
+        _RealClient.__init__(self, *a, **{**kw, "transport": httpx.MockTransport(_otx_and_errors)})})
+    try:
+        out = run(ti.lookup_strings(["example.com", "bad-c2.top", SHA], c, target_family="AsyncRAT"))
+        # whitelisted by OTX: not malicious, and the string can only be weak
+        assert out["example.com"]["verdict"] == "known_benign", out["example.com"]
+        assert classify.tier_for("example.com", "domain", ti_verdict="known_benign")[0] == "weak"
+        assert out["bad-c2.top"]["verdict"] == "verified_family"
+        assert out["bad-c2.top"]["sources"][0]["provider"] == "otx"
+        # rejected key / rate limit / odd status: errors, with the reason, not cached
+        notes = " ".join(out[SHA]["notes"])
+        assert "rejected the API key (HTTP 403)" in notes and "HTTP 429" in notes, notes
+        assert out[SHA]["verdict"] == "unknown"
+        import sqlite3
+        cached = {r[0] for r in sqlite3.connect(c.db_path).execute(
+            "SELECT provider FROM ti_cache WHERE indicator=?", (SHA,))}
+        assert cached == {"otx"}, cached   # only OTX's real answer is cached
+        hosts = run(ti.lookup_strings(["host-test.top"], c, use_cache=False))
+        assert "urlhaus answered 'illegal_host'" in " ".join(hosts["host-test.top"]["notes"])
+    finally:
+        ti.httpx.AsyncClient = MockedClient
 
 def test_ti_results_are_cached():
     c = cfg(db_path=os.path.join(TMP, "cache_test.db"))

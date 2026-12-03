@@ -57,6 +57,10 @@ _WIN_PATH = re.compile(r"^(?:[A-Za-z]:\\|%[A-Za-z_]+%\\|\\\\)")
 _UNIX_PATH = re.compile(r"^/(?:[\w.-]+/)*[\w.-]+/?$")
 _API = re.compile(r"^(?:Nt|Zw|Rtl)?[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+(?:A|W|Ex|ExA|ExW)?$")
 
+_TLD_EXTENSIONS = {"com", "zip", "sh", "py", "pl", "so", "bin", "cfg"}
+_DOS_COM_NAMES = {"command.com", "win.com", "mode.com", "more.com", "chcp.com",
+                  "format.com", "tree.com", "diskcopy.com", "edit.com"}
+
 def _extension(value: str) -> str:
     base = re.split(r"[\\/]", value)[-1]
     return base.rsplit(".", 1)[1].lower() if "." in base else ""
@@ -83,7 +87,12 @@ def classify_string(value: str) -> str:
     if _EMAIL.match(v):
         return "email"
     if " " not in v and "\\" not in v and "/" not in v and "." in v:
-        if _extension(v) in FILE_EXTENSIONS:
+        ext = _extension(v)
+        # extensions that are also top-level domains: example.com, cdn.evil.zip
+        if ext in _TLD_EXTENSIONS and _DOMAIN.match(v) and low not in _DOS_COM_NAMES and (
+                ext == "com" or v.count(".") >= 2):
+            return "domain"
+        if ext in FILE_EXTENSIONS:
             return "file_name"
         if _DOMAIN.match(v):
             return "domain"
@@ -112,6 +121,8 @@ def tier_for(value: str, kind: str, *, ti_verdict: str = "unknown", benign_hits:
     low = (value or "").lower()
     if benign_hits >= 2:
         return "weak", f"found in {benign_hits} clean files"
+    if ti_verdict == "known_benign":
+        return "weak", "threat intel lists it as a well-known legitimate indicator"
     if kind in ("api_name", "command_line", "generic_text"):
         return "weak", {"api_name": "Windows API names are used by legitimate software",
                         "command_line": "admin commands also appear in legitimate scripts",

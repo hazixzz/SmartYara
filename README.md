@@ -354,7 +354,8 @@ source and a link:
 | `verified_family` | A provider lists it for the rule's target family |
 | `verified_other_family` | Known malicious, but for another family (warning) |
 | `malicious_unattributed` | Known malicious, no family given |
-| `unknown` | No provider knows it (or no key / timeout) |
+| `unknown` | No provider knows it (or no key / timeout / rejected key) |
+| `known_benign` | OTX whitelists it (e.g. `example.com`); the string becomes weak |
 | `not_applicable` | Not an IOC (API names, text, commands) |
 
 - Results are cached in the `ti_cache` table for `TI_CACHE_TTL_HOURS` (24).
