@@ -3,6 +3,7 @@ history filters and ownership. Run from backend/: python test_phase1.py
 (also works with pytest). Uses a temporary DB and upload folder, and never
 calls Gemini or Ollama."""
 import asyncio, os, sys, tempfile
+from cryptography.fernet import Fernet
 
 TMP = tempfile.mkdtemp()
 # must be set before main is imported; load_dotenv() never overrides them
@@ -12,6 +13,13 @@ os.environ.update({
     "MAX_UPLOAD_MB": "1",
     "GCP_NLP_API_KEY": "",      # regex extraction only, no network
     "ADMIN_PASSWORD": "",
+    # test-only secrets (main refuses to start without strong ones)
+    "SECRET_KEY": "test-secret-key-for-phase1-tests-only-0123456789",
+    "UPLOAD_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+    # these tests upload/log in many times; rate limits are tested in test_phase2a
+    "LOGIN_RATE_LIMIT": "1000/minute",
+    "REGISTER_RATE_LIMIT": "1000/minute",
+    "UPLOAD_RATE_LIMIT": "1000/minute",
 })
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.chdir(TMP)

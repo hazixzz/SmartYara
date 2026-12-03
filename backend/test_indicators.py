@@ -1,9 +1,15 @@
 """Registry key extraction tests. Run from backend/: python test_indicators.py"""
 import asyncio, os, sys, tempfile
+from cryptography.fernet import Fernet
 
 # main.py creates its DB and uploads/ in the cwd on import; keep them out of the repo
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.chdir(tempfile.mkdtemp())
+# test-only secrets (main refuses to start without strong ones)
+os.environ.update({
+    "SECRET_KEY": "test-secret-key-for-indicator-tests-only-0123456789",
+    "UPLOAD_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+})
 import main
 
 SAMPLE = r'''

@@ -10,20 +10,37 @@ import sqlite3, os, hashlib, jwt, shutil, httpx, json, re, bcrypt, asyncio, time
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
+# ── Startup checks: refuse to run with weak or missing secrets ───────────────
+GENERATE_SECRET_CMD = 'python -c "import secrets; print(secrets.token_urlsafe(48))"'
+# Old placeholders that must never sign real tokens
+WEAK_SECRET_KEYS = {"smartyara-secret-change-in-prod",
+                    "smartyara-change-this-in-production"}
+MIN_SECRET_KEY_LENGTH = 32
+
+def startup_config_errors() -> list[str]:
+    errors = []
+    key = os.getenv("SECRET_KEY", "")
+    if not key:
+        errors.append("SECRET_KEY is missing.")
+    elif key in WEAK_SECRET_KEYS:
+        errors.append("SECRET_KEY is still the old default value.")
+    elif len(key) < MIN_SECRET_KEY_LENGTH:
+        errors.append(f"SECRET_KEY is too short ({len(key)} characters, "
+                      f"need at least {MIN_SECRET_KEY_LENGTH}).")
+    if errors:
+        errors.append(f"Generate one with:  {GENERATE_SECRET_CMD}\n"
+                      f"and put it in backend/.env as SECRET_KEY=<value>")
+    return errors
+
+_config_errors = startup_config_errors()
+if _config_errors:
+    # SystemExit prints the message and stops uvicorn without a long traceback
+    raise SystemExit("SmartYARA will not start:\n  " + "\n  ".join(_config_errors))
+
 app = FastAPI(title="SmartYARA API")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    # lets the web app read the export filename
-    expose_headers=["Content-Disposition"],
-)
-
 # ── Config ──────────────────────────────────────────────────────────────────
-SECRET_KEY      = os.getenv("SECRET_KEY", "smartyara-secret-change-in-prod")
+SECRET_KEY      = os.environ["SECRET_KEY"]
 ALGORITHM       = "HS256"
 TOKEN_EXPIRE_MIN = 60 * 8   # 8 hours
 
@@ -82,6 +99,23 @@ async def reject_oversized_uploads(request: Request, call_next):
 
 def _too_large_message() -> str:
     return f"File too large (max {MAX_UPLOAD_MB:g} MB)"
+
+# CORS: only the configured frontend origins, plus localhost/127.0.0.1 on any
+# port (flutter run picks a random port). Added after the other middleware so
+# it is the outermost layer and its headers are also on 413/429 responses.
+FRONTEND_ORIGINS = [o.strip().rstrip("/") for o in
+                    os.getenv("FRONTEND_ORIGINS", "").split(",") if o.strip()]
+LOCAL_ORIGIN_REGEX = r"^http://(localhost|127\.0\.0\.1)(:\d+)?$"
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=FRONTEND_ORIGINS,
+    allow_origin_regex=LOCAL_ORIGIN_REGEX,
+    allow_credentials=False,   # auth uses a Bearer header, not cookies
+    allow_methods=["*"],
+    allow_headers=["*"],
+    # lets the web app read the export filename
+    expose_headers=["Content-Disposition"],
+)
 
 # ── Database ─────────────────────────────────────────────────────────────────
 def get_db():
