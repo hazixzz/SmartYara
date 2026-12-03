@@ -1,0 +1,260 @@
+"""Evaluate rule generation under different configurations (Chapter 5).
+
+Run from backend/:
+  python eval/run_eval.py --dry-run
+  python eval/run_eval.py --artifacts my_artifacts/ --benign clean_files/ \\
+      --samples malware_samples/ --configs gemini:structured:rag,ollama:raw:norag
+
+A configuration is provider:mode:rag
+  provider  gemini | ollama | chain (Gemini, then Ollama, as in the app)
+  mode      structured | raw        (JSON + rule builder, or the old raw YARA)
+  rag       rag | norag
+or just "template" for the no-LLM baseline. If a model fails, the pipeline
+falls back as in the app, so check the generated_by column.
+
+Inputs: --artifacts is a folder of text artifacts (.txt/.log/...). --benign
+is an optional folder of clean files; every rule is scanned against them and
+any match is a false positive. --samples is an optional folder of files to
+detect: a sample belongs to an artifact when its file name starts with the
+artifact's name without extension (e.g. emotet1.txt -> emotet1_sample.bin).
+
+Outputs (in --out, default eval/out/<timestamp>/): results.csv with one row
+per artifact and configuration, and summary.md with per-configuration
+averages as a Markdown table for the report.
+
+Nothing here touches the app's database: it uses a temporary one.
+"""
+import argparse, asyncio, csv, os, statistics, sys, tempfile, time
+
+BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_TMP = tempfile.mkdtemp(prefix="smartyara_eval_")
+# before importing main: keep the real DB and uploads untouched
+os.environ["DB_PATH"] = os.path.join(_TMP, "eval.db")
+os.environ["UPLOAD_DIR"] = os.path.join(_TMP, "uploads")
+os.environ["ADMIN_PASSWORD"] = ""
+sys.path.insert(0, BACKEND)
+import main   # noqa: E402
+import yara   # noqa: E402
+
+DEFAULT_CONFIGS = ["gemini:structured:rag", "gemini:raw:norag",
+                   "ollama:structured:rag", "ollama:raw:norag", "template"]
+DRY_RUN_CONFIGS = ["ollama:structured:rag", "ollama:raw:norag", "template"]
+TEXT_EXTENSIONS = (".txt", ".log", ".json", ".csv", ".xml", ".md")
+
+DRY_RUN_ARTIFACTS = {
+    "injector_report.txt": (
+        "Sandbox report: process injection observed\n"
+        "CreateRemoteThread VirtualAllocEx WriteProcessMemory OpenProcess\n"
+        "Dropped: C:\\Users\\Public\\svchost32.exe\n"
+        "Persistence: HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\svcupdate\n"
+        "C2: http://malicious-update.top/payload.bin (192.168.56.101)\n"),
+    "ransom_note_log.txt": (
+        "Ransomware execution log\n"
+        "vssadmin.exe delete shadows /all /quiet\n"
+        "CryptEncrypt CryptGenKey FindFirstFileW FindNextFileW\n"
+        "Encrypted files renamed to *.lockbyte\n"
+        "Ransom note: C:\\Users\\Public\\README_RESTORE_FILES.txt\n"
+        "Contact: restore-files@protonmail.example (tor: lockbyteabcxyz.onion)\n"),
+}
+DRY_RUN_BENIGN = {
+    "windows_update_log.txt": (
+        "Windows Update: Installing KB5031356\nCreateProcess C:\\Windows\\System32\\svchost.exe\n"
+        "Downloading from http://download.windowsupdate.com/update.cab\n"),
+    "readme.md": "# My project\nThis tool calls VirtualAlloc to reserve memory.\n",
+}
+
+def parse_config(name: str) -> dict:
+    if name == "template":
+        return {"name": name, "provider": "template", "structured": False, "rag": False}
+    parts = name.split(":")
+    if len(parts) != 3 or parts[0] not in ("gemini", "ollama", "chain") \
+            or parts[1] not in ("structured", "raw") or parts[2] not in ("rag", "norag"):
+        sys.exit(f"Bad config {name!r}: use provider:structured|raw:rag|norag or template")
+    return {"name": name, "provider": parts[0], "structured": parts[1] == "structured",
+            "rag": parts[2] == "rag"}
+
+def read_text_files(folder: str) -> dict[str, bytes]:
+    files = {}
+    for f in sorted(os.listdir(folder)):
+        path = os.path.join(folder, f)
+        if os.path.isfile(path) and f.lower().endswith(TEXT_EXTENSIONS):
+            with open(path, "rb") as fh:
+                files[f] = fh.read()
+    return files
+
+def read_all_files(folder: str) -> dict[str, bytes]:
+    files = {}
+    for f in sorted(os.listdir(folder)) if folder else []:
+        path = os.path.join(folder, f)
+        if os.path.isfile(path):
+            with open(path, "rb") as fh:
+                files[f] = fh.read()
+    return files
+
+async def run_one(artifact: str, data: bytes, config: dict, use_nlp: bool) -> dict:
+    text = data.decode("utf-8", errors="ignore")
+    indicators = (await main.extract_indicators_nlp(text) if use_nlp
+                  else main.extract_indicators_regex(text))
+    started = time.time()
+    if config["provider"] == "template":
+        techniques = [t["id"] for t in main.rag_kb.match_attack(indicators, text)]
+        rule_text, generated_by = main._fallback_yara(artifact, indicators, techniques), "template"
+        info = {"metrics": main.rule_builder.analyze_rule_text(rule_text, indicators, text)}
+    else:
+        providers = ("gemini", "ollama") if config["provider"] == "chain" else (config["provider"],)
+        rule_text, generated_by, info = await main.generate_yara_rule(
+            artifact, indicators, text, providers=providers,
+            structured=config["structured"], rag=config["rag"])
+    latency = time.time() - started
+    compiled, message = main.validate_yara(rule_text)
+    metrics = info.get("metrics") or {}
+    return {"rule_text": rule_text, "generated_by": generated_by, "compiled": compiled,
+            "compile_error": "" if compiled else message, "repaired": bool(info.get("repaired")),
+            "latency_s": round(latency, 2), "n_indicators": len(indicators),
+            "n_strings": metrics.get("n_strings"), "n_dropped": metrics.get("n_dropped", ""),
+            "strings_grounded_ratio": metrics.get("grounded_ratio"),
+            "condition_type": metrics.get("condition_type"),
+            "n_required": metrics.get("n_required"),
+            "rag_sources": "; ".join(f"{s['name']} ({s['score']})"
+                                     for s in info.get("rag_sources") or [])}
+
+def scan(rule_text: str, files: dict[str, bytes]) -> list[str]:
+    rules = yara.compile(source=rule_text)
+    return [name for name, data in files.items() if rules.match(data=data)]
+
+COLUMNS = ["artifact", "config", "generated_by", "compiled", "repaired", "latency_s",
+           "n_indicators", "n_strings", "n_dropped", "strings_grounded_ratio",
+           "condition_type", "n_required", "rag_sources", "self_match",
+           "false_positive_hits", "false_positive_files", "detection_hit", "compile_error"]
+
+async def evaluate(artifacts: dict[str, bytes], benign: dict[str, bytes],
+                   samples: dict[str, bytes], configs: list[dict], out_dir: str,
+                   use_nlp: bool) -> list[dict]:
+    os.makedirs(os.path.join(out_dir, "rules"), exist_ok=True)
+    rows = []
+    for artifact, data in artifacts.items():
+        stem = os.path.splitext(artifact)[0]
+        own_samples = {n: d for n, d in samples.items() if n.startswith(stem)}
+        for config in configs:
+            print(f"[eval] {artifact} :: {config['name']}", flush=True)
+            r = await run_one(artifact, data, config, use_nlp)
+            row = {"artifact": artifact, "config": config["name"], **r}
+            if r["compiled"]:
+                fps = scan(r["rule_text"], benign)
+                row.update(self_match=bool(scan(r["rule_text"], {artifact: data})),
+                           false_positive_hits=len(fps), false_positive_files="; ".join(fps),
+                           detection_hit=(bool(scan(r["rule_text"], own_samples))
+                                          if own_samples else ""))
+            else:
+                row.update(self_match=False, false_positive_hits="", false_positive_files="",
+                           detection_hit="" if not own_samples else False)
+            rule_file = f"{stem}__{config['name'].replace(':', '_')}.yar"
+            with open(os.path.join(out_dir, "rules", rule_file), "w", encoding="utf-8") as f:
+                f.write(r["rule_text"] + "\n")
+            print(f"       -> {row['generated_by']}, compiled={row['compiled']}, "
+                  f"n_required={row['n_required']}, FP={row['false_positive_hits']}, "
+                  f"{row['latency_s']}s", flush=True)
+            rows.append(row)
+    return rows
+
+def _pct(values) -> str:
+    values = [v for v in values if v != ""]
+    return f"{100 * sum(bool(v) for v in values) / len(values):.0f}%" if values else "-"
+
+def _avg(values, digits=2) -> str:
+    values = [float(v) for v in values if v not in ("", None)]
+    return f"{statistics.mean(values):.{digits}f}" if values else "-"
+
+def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples: bool) -> str:
+    lines = ["| Config | Runs | Model answered | Compiled | Repaired | Avg latency (s) | "
+             "Avg strings | Grounded strings | Needs >=2 strings | Self-match | "
+             f"False positives (of {n_benign} benign) |" + (" Detection |" if has_samples else ""),
+             "|---|---|---|---|---|---|---|---|---|---|---|" + ("---|" if has_samples else "")]
+    for config in configs:
+        rs = [r for r in rows if r["config"] == config["name"]]
+        if not rs:
+            continue
+        answered = [r["generated_by"] != "template" for r in rs] \
+            if config["provider"] != "template" else ["" for _ in rs]
+        fp_runs = [r["false_positive_hits"] for r in rs if r["false_positive_hits"] != ""]
+        line = (f"| {config['name']} | {len(rs)} | {_pct(answered)} | "
+                f"{_pct([r['compiled'] for r in rs])} | {_pct([r['repaired'] for r in rs])} | "
+                f"{_avg([r['latency_s'] for r in rs], 1)} | {_avg([r['n_strings'] for r in rs], 1)} | "
+                f"{_avg([r['strings_grounded_ratio'] for r in rs])} | "
+                f"{_pct([(r['n_required'] or 0) >= 2 for r in rs])} | "
+                f"{_pct([r['self_match'] for r in rs])} | "
+                f"{_avg(fp_runs)} avg, {sum(1 for v in fp_runs if v)} rule(s) with any |")
+        if has_samples:
+            line += f" {_pct([r['detection_hit'] for r in rs])} |"
+        lines.append(line)
+    notes = [
+        "",
+        "- **Model answered**: share of runs where the configured model produced the rule "
+        "(otherwise the pipeline fell back, see `generated_by`).",
+        "- **Grounded strings**: average share of a rule's strings that really appear in "
+        "the artifact or its extracted indicators.",
+        "- **Needs >=2 strings**: share of rules whose condition can't fire on a single string "
+        "(`n_required` >= 2; computed by analysing the condition).",
+        "- **Self-match**: the rule matches the artifact it was generated from.",
+        "- **False positives**: matches on the clean files; lower is better.",
+    ]
+    return "\n".join(lines + notes) + "\n"
+
+def write_outputs(rows, configs, out_dir, n_benign, has_samples, args_text):
+    with open(os.path.join(out_dir, "results.csv"), "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    summary = summarise(rows, configs, n_benign, has_samples)
+    with open(os.path.join(out_dir, "summary.md"), "w", encoding="utf-8") as f:
+        f.write(f"# SmartYARA evaluation\n\nRun: `{args_text}`  \n"
+                f"Date: {time.strftime('%Y-%m-%d %H:%M')}  \n"
+                f"Models: Gemini `{main.GEMINI_MODEL}`"
+                f"{' (fallback ' + main.GEMINI_FALLBACK_MODEL + ')' if main.GEMINI_FALLBACK_MODEL else ''}"
+                f", Ollama `{main.OLLAMA_MODEL}`; RAG top-k {main.RAG_TOP_K}, "
+                f"min score {main.RAG_MIN_SCORE}\n\n{summary}")
+    return summary
+
+def main_cli(argv=None):
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--artifacts", help="folder of text artifacts")
+    p.add_argument("--benign", help="folder of clean files for false-positive testing")
+    p.add_argument("--samples", help="folder of files to detect (name starts with the artifact's)")
+    p.add_argument("--configs", help="comma-separated configurations (see above)")
+    p.add_argument("--out", help="output folder (default eval/out/<timestamp>)")
+    p.add_argument("--use-nlp", action="store_true",
+                   help="extract indicators with Google NLP as the app does (default: regex, "
+                        "which is deterministic)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="use 2 built-in artifacts and 2 benign files")
+    args = p.parse_args(argv)
+
+    if args.dry_run:
+        artifacts = {k: v.encode() for k, v in DRY_RUN_ARTIFACTS.items()}
+        benign = {k: v.encode() for k, v in DRY_RUN_BENIGN.items()}
+        samples = {}
+        config_names = (args.configs or ",".join(DRY_RUN_CONFIGS)).split(",")
+    else:
+        if not args.artifacts:
+            p.error("--artifacts is required (or use --dry-run)")
+        artifacts = read_text_files(args.artifacts)
+        benign = read_all_files(args.benign) if args.benign else {}
+        samples = read_all_files(args.samples) if args.samples else {}
+        config_names = (args.configs or ",".join(DEFAULT_CONFIGS)).split(",")
+        if not artifacts:
+            sys.exit(f"No text artifacts found in {args.artifacts}")
+    configs = [parse_config(c.strip()) for c in config_names if c.strip()]
+    out_dir = args.out or os.path.join(BACKEND, "eval", "out", time.strftime("%Y%m%d_%H%M%S"))
+    os.makedirs(out_dir, exist_ok=True)
+    print(f"[eval] {len(artifacts)} artifact(s) x {len(configs)} config(s); "
+          f"{len(benign)} benign, {len(samples)} sample file(s) -> {out_dir}")
+    rows = asyncio.run(evaluate(artifacts, benign, samples, configs, out_dir, args.use_nlp))
+    summary = write_outputs(rows, configs, out_dir, len(benign), bool(samples),
+                            " ".join(["run_eval.py"] + (argv or sys.argv[1:])))
+    print("\n" + summary)
+    print(f"[eval] wrote {os.path.join(out_dir, 'results.csv')} and summary.md")
+    return out_dir
+
+if __name__ == "__main__":
+    main_cli()
