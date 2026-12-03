@@ -55,6 +55,9 @@
     {"pattern": "\\\\CurrentVersion\\\\Run",  "id": "T1547.001", "name": "Boot or Logon Autostart Execution: Registry Run Keys"},
     {"pattern": "vssadmin(\\.exe)?\\s+delete\\s+shadows", "id": "T1490", "name": "Inhibit System Recovery"},
     {"pattern": "bcdedit(\\.exe)?\\s.*recoveryenabled", "id": "T1490", "name": "Inhibit System Recovery"},
+    {"pattern": "bcdedit(\\.exe)?\\s.*bootstatuspolicy", "id": "T1490", "name": "Inhibit System Recovery"},
+    {"pattern": "wmic(\\.exe)?\\s+shadowcopy\\s+delete", "id": "T1490", "name": "Inhibit System Recovery"},
+    {"pattern": "\\\\Control Panel\\\\Desktop\\\\Wallpaper", "id": "T1491.001", "name": "Defacement: Internal Defacement"},
     {"pattern": "\\bschtasks(\\.exe)?\\b", "id": "T1053.005", "name": "Scheduled Task/Job: Scheduled Task"},
     {"pattern": "\\bpowershell(\\.exe)?\\b", "id": "T1059.001", "name": "Command and Scripting Interpreter: PowerShell"},
     {"pattern": "\\bcmd(\\.exe)?\\s+/c\\b", "id": "T1059.003", "name": "Command and Scripting Interpreter: Windows Command Shell"}
