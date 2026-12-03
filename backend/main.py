@@ -71,7 +71,13 @@ GEMINI_API_KEY  = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL    = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
 # Gemini 3.x uses thinkingLevel (low/medium/high; 3.6 also allows minimal)
 GEMINI_THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low")
-GEMINI_RETRIES  = 3
+GEMINI_RETRIES  = 3      # attempts per model for network errors
+# An overloaded model (429/500/503) gets this many attempts before the next
+# model is tried; overload rarely clears within a few seconds
+GEMINI_OVERLOAD_ATTEMPTS = int(os.getenv("GEMINI_OVERLOAD_ATTEMPTS", "2"))
+# Seconds of the shared budget kept back for GEMINI_FALLBACK_MODEL, so a slow
+# primary model can't use up all the time
+GEMINI_FALLBACK_RESERVE = float(os.getenv("GEMINI_FALLBACK_RESERVE", "30"))
 # Per-request timeout; Gemini 3.x can take over a minute under heavy load
 GEMINI_TIMEOUT  = float(os.getenv("GEMINI_TIMEOUT", "90"))
 # Total time shared by ALL Gemini attempts (both models, all retries) before
@@ -836,11 +842,18 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
         attempts.append(("ollama", OLLAMA_MODEL))
 
     gemini_deadline = time.monotonic() + GEMINI_TOTAL_BUDGET
+    has_gemini_fallback = sum(1 for p, _ in attempts if p == "gemini") > 1
     schema = rule_builder.RULE_SCHEMA if structured else None
     for provider, model in attempts:
+        # the primary Gemini model stops early enough to leave the fallback
+        # model GEMINI_FALLBACK_RESERVE seconds of the shared budget
+        deadline = gemini_deadline
+        if provider == "gemini" and model == GEMINI_MODEL and has_gemini_fallback:
+            deadline = gemini_deadline - min(GEMINI_FALLBACK_RESERVE, GEMINI_TOTAL_BUDGET / 2)
+
         async def call(p):
             if provider == "gemini":
-                return await _call_gemini(model, system, p, gemini_deadline, schema=schema)
+                return await _call_gemini(model, system, p, deadline, schema=schema)
             return await _call_ollama(model, system, p, schema=schema)
 
         text, error = await call(prompt)
@@ -1013,10 +1026,11 @@ async def _call_gemini(model: str, system: str, prompt: str, deadline: float,
     # Retry transient failures (overloaded model, rate limit, timeout)
     reason = ""
     r = None
+    overloaded = 0
     async with httpx.AsyncClient() as client:
         for attempt in range(GEMINI_RETRIES):
             if attempt:
-                await asyncio.sleep(2 ** attempt)
+                await asyncio.sleep(attempt)   # 1s, then 2s
             remaining = deadline - time.monotonic()
             if remaining < 5:
                 reason = (reason + "; " if reason else "") + "Gemini time budget used up"
@@ -1035,6 +1049,9 @@ async def _call_gemini(model: str, system: str, prompt: str, deadline: float,
             if r.status_code in (429, 500, 503):
                 reason = f"HTTP {r.status_code}"
                 r = None
+                overloaded += 1
+                if overloaded >= GEMINI_OVERLOAD_ATTEMPTS:
+                    break      # move on to the next model instead of waiting
                 continue
             break
     if r is None:
