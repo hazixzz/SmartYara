@@ -38,7 +38,9 @@ GOOD_RULE = '''rule Test_Rule {
 }'''
 EDITED_RULE = GOOD_RULE.replace('$a\n}', '$a and filesize < 1MB\n}')
 BAD_RULE = 'rule Broken { condition: $missing }'
-CHECKLIST = {item: True for item in main.REVIEW_CHECKLIST}
+# Phase 3A: the manual 6-item checklist became an automated one (Environment 1);
+# approving needs "reviewed" plus a justification for every WARN row
+JUSTIFICATION = "Reviewed by the test analyst: acceptable for this test rule."
 
 async def fake_generate(filename, indicators, raw_text):
     return GOOD_RULE, "gemini:test-model"
@@ -61,9 +63,13 @@ def new_rule(headers=A, name="sample.txt"):
     assert r.status_code == 200, r.text
     return r.json()
 
-def approve(rule_id, checklist=CHECKLIST, headers=A):
-    return client.post(f"/rules/{rule_id}/approve", headers=headers,
-                       json={"checklist": checklist})
+def approve(rule_id, headers=A, reviewed=True, justify=True):
+    body = {"reviewed": reviewed, "justifications": {}}
+    v = client.get(f"/rules/{rule_id}/validation", headers=headers)
+    if v.status_code == 200 and justify:
+        body["justifications"] = {r["id"]: JUSTIFICATION for r in v.json()["checklist"]
+                                  if r["status"] == "warn"}
+    return client.post(f"/rules/{rule_id}/approve", headers=headers, json=body)
 
 # ── Upload checks ──────────────────────────────────────────────────────────────
 def test_upload_rejects_bad_extension():
@@ -148,13 +154,14 @@ def test_restore_creates_new_version():
     assert v3["rule_text"] == GOOD_RULE
 
 # ── Approve / export ───────────────────────────────────────────────────────────
-def test_approve_fails_with_incomplete_checklist():
+def test_approve_fails_with_incomplete_review():
+    # was: an unticked manual checklist item; now: the review isn't confirmed,
+    # or a WARN row has no justification
     rid = new_rule()["rule_id"]
-    partial = dict(CHECKLIST, **{main.REVIEW_CHECKLIST[2]: False})
-    r = approve(rid, partial)
-    assert r.status_code == 400 and main.REVIEW_CHECKLIST[2] in r.json()["detail"]
-    r = approve(rid, {})
-    assert r.status_code == 400
+    r = approve(rid, reviewed=False)
+    assert r.status_code == 400 and "reviewed" in r.json()["detail"]
+    r = approve(rid, justify=False)
+    assert r.status_code == 400 and "Justify" in r.json()["detail"]
 
 def test_approve_succeeds_then_409():
     rid = new_rule()["rule_id"]
@@ -228,7 +235,7 @@ def test_other_user_gets_404_everywhere():
         ("get",  f"/rules/{rid}/versions", None),
         ("get",  f"/rules/{rid}/versions/1", None),
         ("post", f"/rules/{rid}/versions/1/restore", None),
-        ("post", f"/rules/{rid}/approve", {"checklist": CHECKLIST}),
+        ("post", f"/rules/{rid}/approve", {"reviewed": True}),
         ("get",  f"/rules/{rid}/export", None),
     ]
     for method, url, body in calls:

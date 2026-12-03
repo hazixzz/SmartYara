@@ -16,9 +16,11 @@ import rule_builder
 from rag import kb as rag_kb
 from intel import attack as attack_intel
 from intel.analyze import analyze_rule, resolve_family
+from intel.candidates import extract_candidates
 from intel.classify import TI_KINDS, classify_string
 from intel.ti import TI_CACHE_SCHEMA, TIConfig, lookup_strings, providers_status
 from validation.benign_scan import BENIGN_CACHE_SCHEMA, BenignCorpus
+from validation import env1
 import sqlite3, os, hashlib, jwt, shutil, httpx, json, re, bcrypt, asyncio, time, uuid
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
@@ -122,6 +124,16 @@ BENIGN_DIR      = os.getenv("BENIGN_DIR") or os.path.join(   # empty -> the defa
 BENIGN_DROP_THRESHOLD = float(os.getenv("BENIGN_DROP_THRESHOLD", "0.05"))
 INTEL_REFRESH_RATE_LIMIT = os.getenv("INTEL_REFRESH_RATE_LIMIT", "5/minute")   # per user
 
+# Phase 3A: rule-quality limits (passed to the builder) and Environment 1
+RULE_OPTIONS = {
+    "max_weak": int(os.getenv("RULE_MAX_WEAK", "4")),
+    "max_strings": int(os.getenv("RULE_MAX_STRINGS", str(rule_builder.MAX_STRINGS))),
+    "min_strong_medium": int(os.getenv("RULE_MIN_STRONG_MEDIUM", "4")),
+    "string_max_len": int(os.getenv("STRING_MAX_LEN", "80")),
+}
+VALIDATE_RATE_LIMIT = os.getenv("VALIDATE_RATE_LIMIT", "10/minute")   # per user
+MIN_JUSTIFICATION = 10   # characters, for each WARN row at approval
+
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "uploads")
 DB_PATH    = os.getenv("DB_PATH", "smartyara.db")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -224,6 +236,10 @@ YARA_RULE_MIGRATIONS = {
     "benign_scan":     "TEXT",                   # JSON: scan result (+ tightening)
     "intel_status":    "TEXT",                   # complete | ti_pending
     "intel_updated_at": "TEXT",
+    # Phase 3A: calibrated confidence, observed ATT&CK, the approved validation
+    "confidence_reason": "TEXT",
+    "observed_behaviours": "TEXT",               # JSON: techniques seen only in the artifact
+    "approved_validation_id": "INTEGER REFERENCES rule_validations(id)",
 }
 
 # Columns added to users for roles, disabling and account lockout
@@ -241,7 +257,7 @@ ARTIFACT_MIGRATIONS = {
 }
 COLUMN_MIGRATIONS = {"users": USER_MIGRATIONS, "yara_rules": YARA_RULE_MIGRATIONS,
                      "artifacts": ARTIFACT_MIGRATIONS}
-NEWER_TABLES = {"rule_versions", "audit_logs", "ti_cache", "benign_cache"}
+NEWER_TABLES = {"rule_versions", "audit_logs", "ti_cache", "benign_cache", "rule_validations"}
 
 def _backup_before_migration(conn):
     """Copy the DB file once before changing an existing schema."""
@@ -348,6 +364,22 @@ def init_db():
         CREATE TRIGGER IF NOT EXISTS audit_logs_no_delete
             BEFORE DELETE ON audit_logs
             BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
+        -- Validation runs of a rule version: 'env1' (static, Phase 3A), later
+        -- 'wazuh-ubuntu' / 'wazuh-kali' (SIEM lab, Phase 3B)
+        CREATE TABLE IF NOT EXISTS rule_validations (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            rule_id     INTEGER NOT NULL,
+            version     INTEGER NOT NULL,
+            environment TEXT NOT NULL,          -- 'env1' | 'wazuh-ubuntu' | 'wazuh-kali'
+            status      TEXT NOT NULL,          -- overall: 'pass' | 'warn' | 'fail'
+            report      TEXT NOT NULL,          -- JSON
+            rule_hash   TEXT NOT NULL,          -- SHA-256 of the validated rule text
+            created     TEXT DEFAULT CURRENT_TIMESTAMP,
+            created_by  INTEGER,
+            FOREIGN KEY(rule_id) REFERENCES yara_rules(id),
+            FOREIGN KEY(created_by) REFERENCES users(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_validations_rule ON rule_validations(rule_id, environment, id);
     """)
     # caches for threat-intel lookups and benign-corpus string counts
     conn.executescript(TI_CACHE_SCHEMA + BENIGN_CACHE_SCHEMA)
@@ -947,8 +979,11 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
                                                        "grounded_ratio", "condition_type",
                                                        "n_required", "relaxed")})
         if tiered:
-            info.update(target_family=built["family"], tightening=built["tightening"],
-                        attack_techniques=built["mitre"])
+            family = dict(built["family"], name=built["target_family"] or built["family"]["name"])
+            info.update(target_family=family, tightening=built["tightening"],
+                        attack_techniques=built["mitre"], observed=built["observed"],
+                        candidates=built["candidates"], companion=built["companion"],
+                        references=built["references"])
         return GenerationResult(built["rule_text"], generated_by, info)
 
     print("[generate] no LLM produced a valid rule, using template")
@@ -991,9 +1026,15 @@ async def _accept_structured(text: str, filename: str, indicators: list[dict], r
         ok, msg = validate_yara(built["rule_text"])
         return (built, None) if ok else (None, f"the rule did not compile: {msg}")
 
-    # threat intel for the IOC-like strings, within the upload's time budget
+    # threat intel for the IOC-like strings (the model's and the artifact's
+    # candidates, including hashes as family evidence), within the upload's budget
+    candidates = extract_candidates(raw_text, indicators)
     values = [str(s.get("value", "")) for s in spec.get("strings") or [] if isinstance(s, dict)]
     values += [v.replace("\\\\", "\\") for v in values if "\\\\" in v]
+    # from the candidates only network IOCs and hashes: feeds rarely know file names
+    values += [c["value"] for c in candidates if not c.get("unusable")
+               and c["kind"] in ("hash", "domain", "ip", "url")]
+    values = list(dict.fromkeys(values))
     kinds = {v: classify_string(v) for v in values}
     llm_family = str(spec.get("target_family") or "").strip() or None
     verdicts = await lookup_strings([v for v in values if kinds[v] in TI_KINDS], TI_CONFIG,
@@ -1017,11 +1058,23 @@ async def _accept_structured(text: str, filename: str, indicators: list[dict], r
     def map_mitre(strings, fam):
         return attack_intel.mitre_mapping(strings, family=fam)
 
+    def map_observed(detected_ids, fam):
+        return attack_intel.observed_behaviours(raw_text, indicators, exclude_ids=detected_ids,
+                                                family=fam)
+
+    references = {v: [src["reference"] for src in (verdict or {}).get("sources") or []
+                      if src.get("reference")]
+                  for v, verdict in verdicts.items()
+                  if (verdict or {}).get("verdict") in ("verified_family", "verified_other_family",
+                                                        "malicious_unattributed")}
+
     def build(**extra):
         built = rule_builder.build_rule(
             spec, indicators, raw_text, fallback_name=filename, date=date,
             generated_by=generated_by, policy="tiered", assess=assess, map_mitre=map_mitre,
-            benign_drop_ratio=BENIGN_DROP_THRESHOLD, target_family=family["name"], **extra)
+            benign_drop_ratio=BENIGN_DROP_THRESHOLD, target_family=family["name"],
+            tier_options=dict(RULE_OPTIONS, candidates=candidates, references=references,
+                              map_observed=map_observed), **extra)
         ok, msg = validate_yara(built["rule_text"])
         if not ok:
             raise rule_builder.BuildError(f"the rule did not compile: {msg}")
@@ -1345,14 +1398,16 @@ async def read_checked_upload(file: UploadFile) -> tuple[bytes, str]:
 # ── Rule intel: strength analysis stored with the rule (Phase 2C) ────────────
 async def compute_intel(rule_text: str, *, artifact_text: str, family: Optional[dict] = None,
                         rag_sources: Optional[list] = None, ti_mode: str = "network",
-                        ti_budget: Optional[float] = None) -> dict:
+                        ti_budget: Optional[float] = None,
+                        indicators: Optional[list[dict]] = None) -> dict:
     """analyze_rule() for a rule, deciding the target family first if it isn't
     known (from threat-intel hits and RAG)."""
     family = family or resolve_family(None, rag_sources, None)
     intel = await analyze_rule(rule_text, artifact_text=artifact_text,
                                target_family=family.get("name"),
                                family_evidence=family.get("evidence"), ti_config=TI_CONFIG,
-                               ti_mode=ti_mode, ti_budget=ti_budget, corpus=BENIGN)
+                               ti_mode=ti_mode, ti_budget=ti_budget, corpus=BENIGN,
+                               indicators=indicators)
     if not family.get("name"):
         verdicts = {s["value"]: s["ti"] for s in intel["strings"] if s.get("ti")}
         found = resolve_family(None, rag_sources, verdicts)
@@ -1362,34 +1417,88 @@ async def compute_intel(rule_text: str, *, artifact_text: str, family: Optional[
             intel = await analyze_rule(rule_text, artifact_text=artifact_text,
                                        target_family=family["name"],
                                        family_evidence=family["evidence"], ti_config=TI_CONFIG,
-                                       ti_mode="cache", corpus=BENIGN)
+                                       ti_mode="cache", corpus=BENIGN, indicators=indicators)
     intel["target_family"]["conflict"] = family.get("conflict")
     return intel
 
-def store_intel(conn, rule_id: int, intel: dict, tightening: Optional[dict] = None):
-    """Save an analysis on the rule (the caller commits). A generation-time
-    tightening record is kept when the intel is refreshed later."""
-    if tightening is None:
-        old = conn.execute("SELECT benign_scan FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
+def store_intel(conn, rule_id: int, intel: dict, tightening: Optional[dict] = None,
+                generation: Optional[dict] = None):
+    """Save an analysis on the rule (the caller commits). Generation-time
+    records (tightening, the kept/dropped candidate report, the companion-rule
+    decision) are kept when the intel is refreshed later."""
+    old = conn.execute("SELECT benign_scan, string_intel FROM yara_rules WHERE id=?",
+                       (rule_id,)).fetchone()
+    def old_json(col):
         try:
-            tightening = (json.loads(old[0]) if old and old[0] else {}).get("tightening")
+            return json.loads(old[col]) if old and old[col] else {}
         except ValueError:
-            tightening = None
+            return {}
+    if tightening is None:
+        tightening = old_json("benign_scan").get("tightening")
+    if generation is None:
+        generation = old_json("string_intel").get("generation")
     family = intel["target_family"]
     conn.execute(
         "UPDATE yara_rules SET target_family=?, target_family_evidence=?, target_type=?, "
-        "target_type_reason=?, confidence=?, fp_risk=?, fp_risk_reason=?, string_intel=?, "
-        "benign_scan=?, attack_techniques=?, intel_status=?, intel_updated_at=? WHERE id=?",
+        "target_type_reason=?, confidence=?, confidence_reason=?, fp_risk=?, fp_risk_reason=?, "
+        "string_intel=?, benign_scan=?, attack_techniques=?, observed_behaviours=?, "
+        "intel_status=?, intel_updated_at=? WHERE id=?",
         (family.get("name"), json.dumps({"evidence": family.get("evidence") or [],
                                          "conflict": family.get("conflict")}),
          intel["target_type"], intel["target_type_reason"], intel["confidence"],
-         intel["fp_risk"], intel["fp_risk_reason"],
+         intel.get("confidence_reason"), intel["fp_risk"], intel["fp_risk_reason"],
          json.dumps({"strings": intel["strings"], "blocks": intel["blocks"],
                      "mitre_notes": intel["mitre_notes"],
-                     "family_software": intel["family_software"]}),
+                     "family_software": intel["family_software"],
+                     "references": intel.get("references") or [],
+                     "generation": generation}),
          json.dumps({**intel["benign_scan"], "tightening": tightening}),
-         json.dumps(intel["mitre"]),
+         json.dumps(intel["mitre"]), json.dumps(intel.get("observed") or []),
          "ti_pending" if intel.get("ti_pending") else "complete", utc_now(), rule_id))
+
+# ── Environment 1: static validation of a rule version (Phase 3A) ────────────
+def rule_hash(rule_text: str) -> str:
+    return hashlib.sha256((rule_text or "").strip().encode()).hexdigest()
+
+def _artifact_indicators(conn, artifact_id: int) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT type, value FROM indicators WHERE artifact_id=?", (artifact_id,))]
+
+def store_validation(conn, rule_id: int, intel: dict, artifact_text: str,
+                     user_id: Optional[int]) -> dict:
+    """Run Environment 1 on the rule's current version, save it in
+    rule_validations and put the calibrated confidence on the rule. The
+    caller commits. Returns the stored row as a dict."""
+    rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
+    report = env1.run_env1(rule["rule_text"] or "", intel=intel, artifact_text=artifact_text,
+                           indicators=_artifact_indicators(conn, rule["artifact_id"]),
+                           ti_providers=providers_status(TI_CONFIG))
+    cur = conn.execute(
+        "INSERT INTO rule_validations (rule_id, version, environment, status, report, rule_hash, "
+        "created, created_by) VALUES (?,?,?,?,?,?,?,?)",
+        (rule_id, rule["current_version"], "env1", report["overall"], json.dumps(report),
+         rule_hash(rule["rule_text"]), utc_now(), user_id))
+    conn.execute("UPDATE yara_rules SET confidence=?, confidence_reason=? WHERE id=?",
+                 (report["confidence"]["level"], report["confidence"]["reason"], rule_id))
+    return {"id": cur.lastrowid, "version": rule["current_version"], "status": report["overall"],
+            "report": report}
+
+def latest_validation(conn, rule) -> Optional[dict]:
+    """The newest Environment 1 run for the rule, with "stale": True when the
+    rule changed after it (then it must be re-validated before approval)."""
+    row = conn.execute("SELECT v.*, u.username AS created_by_name FROM rule_validations v "
+                       "LEFT JOIN users u ON u.id = v.created_by "
+                       "WHERE v.rule_id=? AND v.environment='env1' ORDER BY v.id DESC LIMIT 1",
+                       (rule["id"],)).fetchone()
+    if not row:
+        return None
+    out = dict(row)
+    out["report"] = json.loads(out["report"])
+    out["stale"] = (row["version"] != rule["current_version"]
+                    or row["rule_hash"] != rule_hash(rule["rule_text"]))
+    out["checklist"] = out["report"].get("checklist") or []
+    out["checklist_status"] = env1.checklist_status(out["checklist"]) if out["checklist"] else None
+    return out
 
 def _rule_context(conn, rule_id: int) -> tuple:
     """(rule row, artifact text) for re-analysing a rule."""
@@ -1402,10 +1511,13 @@ def _rule_context(conn, rule_id: int) -> tuple:
         text = ""
     return rule, text
 
-async def refresh_rule_intel(rule_id: int, ti_mode: str = "network") -> dict:
-    """Re-analyse a rule's current text and store it. Used after an edit
-    (cache only), by "refresh intel", and in the background after an upload
-    whose threat-intel lookups were still running."""
+async def refresh_rule_intel(rule_id: int, ti_mode: str = "network",
+                             validate_as: Optional[int] = None, validate: bool = True) -> dict:
+    """Re-analyse a rule's current text and store it, then re-run
+    Environment 1 on it. Used after an edit (cache only), by "refresh intel",
+    by "re-validate", and in the background after an upload whose
+    threat-intel lookups were still running. validate_as: the user who
+    triggered it (None for background runs)."""
     conn = get_db()
     try:
         rule, artifact_text = _rule_context(conn, rule_id)
@@ -1415,8 +1527,12 @@ async def refresh_rule_intel(rule_id: int, ti_mode: str = "network") -> dict:
         intel = await compute_intel(rule["rule_text"], artifact_text=artifact_text,
                                     family=family,
                                     rag_sources=json.loads(rule["rag_sources"] or "[]"),
-                                    ti_mode=ti_mode, ti_budget=TI_CONFIG.timeout * 2)
+                                    ti_mode=ti_mode, ti_budget=TI_CONFIG.timeout * 2,
+                                    indicators=_artifact_indicators(conn, rule["artifact_id"]))
         store_intel(conn, rule_id, intel)
+        if validate and rule["is_valid"]:
+            intel["validation"] = store_validation(conn, rule_id, intel, artifact_text,
+                                                   validate_as)
         conn.commit()
         return intel
     finally:
@@ -1488,15 +1604,25 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
     rule_id = cur.lastrowid
     _add_version(conn, rule_id, 1, rule_text, is_valid, validation_msg,
                  "generated", None, user["id"])
+    # commit first: the analysis below writes its caches (benign strings,
+    # threat intel) through its own connections and would wait on this one
+    conn.commit()
     # strength analysis: tiers, threat intel (mostly cached by now), ATT&CK,
     # file type, FP risk and the benign scan
-    intel = None
+    intel, validation = None, None
     if is_valid:
         intel = await compute_intel(rule_text, artifact_text=text,
                                     family=info.get("target_family"), rag_sources=rag_sources,
-                                    ti_mode="network", ti_budget=TI_SYNC_BUDGET)
-        store_intel(conn, rule_id, intel, tightening=info.get("tightening"))
+                                    ti_mode="network", ti_budget=TI_SYNC_BUDGET,
+                                    indicators=indicators)
+        generation = {k: info.get(k) for k in ("candidates", "companion")
+                      if info.get(k) is not None} or None
+        store_intel(conn, rule_id, intel, tightening=info.get("tightening"),
+                    generation=generation)
+        # Environment 1: static validation of version 1, right away
+        validation = store_validation(conn, rule_id, intel, text, user["id"])
         if intel.get("ti_pending"):
+            # lookups still running: finish them, then re-validate
             background.add_task(refresh_rule_intel, rule_id, "network")
     audit(conn, "upload", user=user, request=request, target=("artifact", artifact_id),
           details={"filename": display_name, "filehash": filehash, "rule_id": rule_id,
@@ -1505,7 +1631,8 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
                    "repaired": info.get("repaired"),
                    "rag_sources": [s["name"] for s in rag_sources],
                    "fp_risk": intel["fp_risk"] if intel else None,
-                   "target_family": intel["target_family"]["name"] if intel else None})
+                   "target_family": intel["target_family"]["name"] if intel else None,
+                   "env1": validation["status"] if validation else None})
     conn.commit()
     conn.close()
 
@@ -1529,8 +1656,10 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
         "injection_matches":   injection_matches,
         "target_family": intel["target_family"]["name"] if intel else None,
         "target_type": intel["target_type"] if intel else None,
-        "confidence":  intel["confidence"] if intel else None,
+        "confidence":  (validation["report"]["confidence"]["level"] if validation
+                        else intel["confidence"] if intel else None),
         "fp_risk":     intel["fp_risk"] if intel else None,
+        "validation_status": validation["status"] if validation else None,
         "intel_status": ("ti_pending" if intel and intel.get("ti_pending") else "complete")
                         if intel else None,
     }
@@ -1609,40 +1738,45 @@ def get_rule(artifact_id: int, user=Depends(get_current_user)):
     artifact = conn.execute(
         "SELECT id, filename, filehash, uploaded, injection_suspected, injection_matches "
         "FROM artifacts WHERE id=? AND user_id=?", (artifact_id, user["id"])).fetchone()
+    validation = latest_validation(conn, rule) if rule else None
     conn.close()
     if not rule or not artifact:
         raise HTTPException(status_code=404, detail="No rule found")
     rule = dict(rule)
     rule["checklist"] = json.loads(rule["checklist"]) if rule["checklist"] else None
-    for key in ("rag_sources", "attack_techniques"):
-        rule[key] = json.loads(rule[key]) if rule[key] else []
+    for key in ("rag_sources", "attack_techniques", "observed_behaviours"):
+        rule[key] = json.loads(rule[key]) if rule.get(key) else []
     artifact = dict(artifact)
     artifact["injection_suspected"] = bool(artifact["injection_suspected"])
     artifact["injection_matches"] = (json.loads(artifact["injection_matches"])
                                      if artifact["injection_matches"] else [])
     return {"rule": rule, "artifact": artifact,
             "indicators": [dict(i) for i in indicators],
-            "checklist_items": REVIEW_CHECKLIST}
+            "validation": _validation_response(validation)}
 
 # ── Rule review: edit, versions, approve, export ──────────────────────────────
-# The analyst checklist; approval requires every item to be ticked
-REVIEW_CHECKLIST = [
-    "Rule name is descriptive",
-    "Strings section is relevant",
-    "Condition logic is correct",
-    "No false positive risk detected",
-    "Meta information is complete",
-    "Rule compiles without errors",
-]
+# Approval is based on the automated review checklist from Environment 1
+# (validation/env1.py checklist_rows): FAIL rows block it, WARN rows need a
+# written justification, and the analyst must confirm they reviewed it.
 MAX_RULE_BYTES  = 100 * 1024
 MAX_NOTE_LENGTH = 500
+MAX_JUSTIFICATION = 1000
 
 class RuleEditRequest(BaseModel):
     rule_text: str
     change_note: Optional[str] = None
 
 class ApproveRequest(BaseModel):
-    checklist: dict[str, bool]
+    reviewed: bool = False                     # "I reviewed the automated results"
+    justifications: dict[str, str] = {}        # checklist row id -> why a WARN is acceptable
+
+def _validation_response(v: Optional[dict]) -> Optional[dict]:
+    if not v:
+        return None
+    return {"id": v["id"], "version": v["version"], "environment": v["environment"],
+            "status": v["status"], "stale": v["stale"], "created": v["created"],
+            "created_by": v.get("created_by_name"), "checklist": v["checklist"],
+            "checklist_status": v["checklist_status"], "report": v["report"]}
 
 def _owned_rule(conn, rule_id: int, user) -> sqlite3.Row:
     """The rule if it belongs to the current user; otherwise 404 (not 403),
@@ -1722,18 +1856,19 @@ def edit_rule(rule_id: int, req: RuleEditRequest, request: Request,
                    "change_note": note, "approval_revoked": _approval_revoked(rule)})
     conn.commit()
     conn.close()
-    _reanalyse_after_change(rule_id)
+    _reanalyse_after_change(rule_id, user["id"])
     conn = get_db()
     result = _rule_summary(conn, rule_id)
     conn.close()
     return {"message": f"Saved as version {version}", "rule": result}
 
-def _reanalyse_after_change(rule_id: int):
+def _reanalyse_after_change(rule_id: int, user_id: Optional[int] = None):
     """After an edit or restore: tiers, ATT&CK and the benign scan are redone
-    for the new text; threat intel comes from the cache (no network)."""
+    for the new text (threat intel from the cache, no network), and
+    Environment 1 validates the new version."""
     try:
-        asyncio.run(refresh_rule_intel(rule_id, "cache"))
-    except Exception as e:   # the edit is saved either way
+        asyncio.run(refresh_rule_intel(rule_id, "cache", validate_as=user_id))
+    except Exception as e:   # the edit is saved either way; the old validation is now stale
         print(f"[intel] re-analysis of rule {rule_id} failed: {type(e).__name__}: {e}")
 
 @app.get("/rules/{rule_id}/versions")
@@ -1785,7 +1920,7 @@ def restore_version(rule_id: int, version: int, request: Request,
     conn.commit()
     conn.close()
     if is_valid:
-        _reanalyse_after_change(rule_id)
+        _reanalyse_after_change(rule_id, user["id"])
     conn = get_db()
     result = _rule_summary(conn, rule_id)
     conn.close()
@@ -1800,31 +1935,102 @@ def approve_rule(rule_id: int, req: ApproveRequest, request: Request,
     if rule["status"] == "approved":
         conn.close()
         raise HTTPException(status_code=409, detail="Rule is already approved")
-    # check on the server too; never trust the UI's checklist state
-    missing = [item for item in REVIEW_CHECKLIST if req.checklist.get(item) is not True]
-    if missing:
-        conn.close()
-        raise HTTPException(status_code=400,
-                            detail=f"Checklist incomplete: {'; '.join(missing)}")
     is_valid, msg = validate_yara(rule["rule_text"] or "")
     if not is_valid:
         conn.close()
         raise HTTPException(status_code=400,
                             detail=f"Cannot approve a rule that does not compile: {msg}")
-    checklist = {item: True for item in REVIEW_CHECKLIST}
+    # everything below is checked on the server; the UI's state is never trusted
+    validation = latest_validation(conn, rule)
+    if not validation or validation["stale"]:
+        conn.close()
+        raise HTTPException(status_code=409,
+                            detail="The rule changed after its last validation (or was never "
+                                   "validated): re-validate before approving")
+    rows = validation["checklist"]
+    failed = [r["label"] for r in rows if r["status"] == "fail"]
+    if failed:
+        conn.close()
+        raise HTTPException(status_code=400,
+                            detail=f"Cannot approve: automated review failed: {'; '.join(failed)}")
+    if not req.reviewed:
+        conn.close()
+        raise HTTPException(status_code=400,
+                            detail="Confirm that you reviewed the automated results")
+    justifications = {}
+    missing = []
+    for r in rows:
+        if r["status"] != "warn":
+            continue
+        text = (req.justifications.get(r["id"]) or "").strip()[:MAX_JUSTIFICATION]
+        if len(text) < MIN_JUSTIFICATION:
+            missing.append(r["label"])
+        else:
+            justifications[r["id"]] = text
+    if missing:
+        conn.close()
+        raise HTTPException(status_code=400,
+                            detail=f"Justify each warning (at least {MIN_JUSTIFICATION} "
+                                   f"characters): {'; '.join(missing)}")
     approved_at = utc_now()
+    # the snapshot this approval was based on (shown later even after re-validation)
+    snapshot = {"format": "automated-v1", "reviewed": True, "validation_id": validation["id"],
+                "validated_version": validation["version"], "validation_status": validation["status"],
+                "confidence": validation["report"]["confidence"],
+                "rows": [{"id": r["id"], "label": r["label"], "status": r["status"],
+                          "reason": r["reason"], "justification": justifications.get(r["id"])}
+                         for r in rows]}
     conn.execute(
-        "UPDATE yara_rules SET status='approved', approved_by=?, approved_at=?, checklist=? "
-        "WHERE id=?",
-        (user["id"], approved_at, json.dumps(checklist), rule_id))
+        "UPDATE yara_rules SET status='approved', approved_by=?, approved_at=?, checklist=?, "
+        "approved_validation_id=? WHERE id=?",
+        (user["id"], approved_at, json.dumps(snapshot), validation["id"], rule_id))
     # the permanent record of this approval (an edit later clears it on the rule)
     audit(conn, "rule_approve", user=user, request=request, target=("rule", rule_id),
           details={"artifact_id": rule["artifact_id"], "version": rule["current_version"],
-                   "approved_at": approved_at, "checklist": checklist})
+                   "approved_at": approved_at, "validation_id": validation["id"],
+                   "validation_status": validation["status"],
+                   "warnings": {r["id"]: r["reason"] for r in rows if r["status"] == "warn"},
+                   "justifications": justifications})
     conn.commit()
     result = _rule_summary(conn, rule_id)
     conn.close()
     return {"message": "Rule approved", "rule": result}
+
+@app.get("/rules/{rule_id}/validation")
+def get_rule_validation(rule_id: int, user=Depends(get_current_user)):
+    """The latest Environment 1 report and automated checklist for the rule
+    (stale: the rule changed since; re-validate before approving)."""
+    conn = get_db()
+    rule = _owned_rule(conn, rule_id, user)
+    validation = latest_validation(conn, rule)
+    conn.close()
+    if not validation:
+        raise HTTPException(status_code=404, detail="Not validated yet")
+    return _validation_response(validation)
+
+@app.post("/rules/{rule_id}/validate")
+@limiter.limit(lambda: VALIDATE_RATE_LIMIT, key_func=user_rate_key)
+async def validate_rule(rule_id: int, request: Request, user=Depends(get_current_user)):
+    """Re-run the analysis (threat intel from the cache, then the providers
+    for anything missing) and Environment 1 on the rule's current version."""
+    conn = get_db()
+    rule = _owned_rule(conn, rule_id, user)
+    conn.close()
+    if not rule["is_valid"]:
+        raise HTTPException(status_code=400, detail="The rule does not compile; fix it first")
+    intel = await refresh_rule_intel(rule_id, "network", validate_as=user["id"])
+    v = intel["validation"]
+    conn = get_db()
+    audit(conn, "rule_validate", user=user, request=request, target=("rule", rule_id),
+          details={"version": v["version"], "validation_id": v["id"], "environment": "env1",
+                   "status": v["status"],
+                   "confidence": v["report"]["confidence"]["level"],
+                   "failed": [c["id"] for c in v["report"]["checks"] if c["status"] == "fail"]})
+    conn.commit()
+    rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
+    validation = latest_validation(conn, rule)
+    conn.close()
+    return _validation_response(validation)
 
 def _intel_response(rule) -> dict:
     """Everything the Strength panel shows, from the stored columns."""
@@ -1843,10 +2049,14 @@ def _intel_response(rule) -> dict:
                           "conflict": family.get("conflict"),
                           "attack_software": details.get("family_software")},
         "target_type": rule["target_type"], "target_type_reason": rule["target_type_reason"],
-        "confidence": rule["confidence"],
+        "confidence": rule["confidence"], "confidence_reason": rule["confidence_reason"],
         "fp_risk": rule["fp_risk"], "fp_risk_reason": rule["fp_risk_reason"],
         "strings": details.get("strings", []), "blocks": details.get("blocks", []),
         "mitre": load("attack_techniques", []), "mitre_notes": details.get("mitre_notes", []),
+        "observed": load("observed_behaviours", []),
+        "references": details.get("references", []),
+        "candidates": (details.get("generation") or {}).get("candidates", []),
+        "companion": (details.get("generation") or {}).get("companion"),
         "benign_scan": load("benign_scan", {}),
         "ti_providers": providers_status(TI_CONFIG),
         "benign_corpus": {"available": BENIGN.available, "files": len(BENIGN.files)},

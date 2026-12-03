@@ -37,7 +37,13 @@ from fastapi.testclient import TestClient
 
 GOOD_RULE = 'rule Test_Rule { strings: $a = "evil.exe" condition: $a }'
 EDITED_RULE = 'rule Test_Rule { strings: $a = "evil.exe" condition: $a and filesize < 1MB }'
-CHECKLIST = {item: True for item in main.REVIEW_CHECKLIST}
+def approve_body(rule_id, headers):
+    """Phase 3A: approval = "reviewed" + a justification for each WARN row of
+    the automated checklist (it replaced the 6 manually ticked items)."""
+    rows = client.get(f"/rules/{rule_id}/validation", headers=headers).json()["checklist"]
+    return {"reviewed": True,
+            "justifications": {r["id"]: "Reviewed by the test analyst, acceptable."
+                               for r in rows if r["status"] == "warn"}}
 
 async def fake_generate(filename, indicators, raw_text):
     return GOOD_RULE, "gemini:test-model"
@@ -265,7 +271,8 @@ def test_audit_rows_written_for_each_action():
     rid = upload(h).json()["rule_id"]
     client.put(f"/rules/{rid}", headers=h, json={"rule_text": EDITED_RULE, "change_note": "n"})
     client.post(f"/rules/{rid}/versions/1/restore", headers=h)
-    client.post(f"/rules/{rid}/approve", headers=h, json={"checklist": CHECKLIST})
+    r = client.post(f"/rules/{rid}/approve", headers=h, json=approve_body(rid, h))
+    assert r.status_code == 200, r.text
     client.get(f"/rules/{rid}/export", headers=h)
     client.put(f"/rules/{rid}", headers=h, json={"rule_text": EDITED_RULE})   # revokes approval
     upload(h, "bad.exe", b"MZ")
