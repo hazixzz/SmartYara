@@ -208,6 +208,102 @@ on the Rule Review screen, entry in the audit log). Artifact content is
 always sent inside `<artifact>…</artifact>`, with a system instruction that
 it is untrusted data. Every generated rule must still compile.
 
+**Sessions.** Changing your password (key icon on the dashboard) or an admin
+resetting it signs out every existing session of that account.
+
+---
+
+## Rule quality: structured output, RAG and ATT&CK (Phase 2B)
+
+**Structured output** (`STRUCTURED_OUTPUT=true`, the default). The model no
+longer writes YARA text. Gemini (JSON schema) and Ollama (`format`) return a
+JSON object: rule name, description, threat level, tags, strings (text, hex
+or regex, with allowed modifiers and the indicator each came from), the
+condition and a short **rationale**. `backend/rule_builder.py` then writes
+the rule:
+
+- **Grounding:** a string is kept only if its value really appears in the
+  artifact or its extracted indicators; made-up strings are dropped and counted.
+- **Escaping and validation:** text strings are escaped correctly; hex and
+  regex strings are syntax-checked.
+- **Condition policy (enforced in code):** with 2 or more strings, at least 2
+  must match (`2 of them`, never `any of them`); `or true`, a lone file-type
+  check (`uint16(0) == 0x5A4D or ...`) and references to undefined strings are
+  repaired. The checker computes the fewest strings that can fire a condition
+  (`n_required`), which the evaluation also reports.
+- **One repair attempt:** if the JSON can't be used or the rule doesn't
+  compile, the error is sent back to the same model once; then the next model
+  in the chain is tried, and finally the template.
+- `STRUCTURED_OUTPUT=false` keeps the old raw-YARA prompt for comparison.
+
+**RAG** (`RAG_ENABLED=true`). For each artifact, the indicators and a short
+excerpt are embedded with Ollama `nomic-embed-text`, and the `RAG_TOP_K` most
+similar real rules from the knowledge base (above `RAG_MIN_SCORE`) are added
+to the prompt as **style examples only** (their strings are dropped unless
+they appear in the artifact). The rules used are stored with the generated
+rule and shown on Rule Review as **"Based on similar rules"**. If Ollama or
+the knowledge base is unavailable, RAG is skipped with a log line and the
+upload still works.
+
+**ATT&CK hints.** `backend/rag/attack_map.json` maps Windows APIs (e.g.
+CreateRemoteThread, VirtualAllocEx, WriteProcessMemory, RegSetValueEx,
+URLDownloadToFile, CryptEncrypt) and strings (Run keys, `vssadmin delete
+shadows`, ...) to MITRE ATT&CK technique IDs. Matches are added to the rule as
+tags and `mitre_attack` meta, and shown on Rule Review. They are hints, not proof.
+
+Rule Review shows all of this in a **"Why this rule"** panel.
+
+### Building the knowledge base
+
+Needs Ollama running with the embedding model (`ollama pull nomic-embed-text`).
+From `backend/`:
+
+```powershell
+python rag/build_kb.py --limit 500        # quick: about 4-5 minutes, 3.6 MB
+python rag/build_kb.py --rebuild          # all ~2,940 usable core rules: about 12 minutes, about 19 MB
+python rag/build_kb.py --rebuild --exclude-family emotet,qakbot   # hold families out
+```
+
+- The first run downloads the YARA-Forge **core** package (1.7 MB zip, 7.5 MB
+  of rules) into `rag/downloads/`.
+- Of its 5,081 rules, 2,127 come from repositories with no licence and are
+  skipped by default (`--include-unlicensed` to use them), and 16 don't
+  compile on their own; about 2,940 are usable.
+- Parsing takes about 3 minutes; embedding about 7 seconds per 50 rules on a
+  GTX 1650. Each batch is saved, so an interrupted build continues where it
+  stopped when you run the same command again.
+- Use `--rules-dir path\to\rules` for local `.yar` files (e.g. a clone of
+  Neo23x0 signature-base) instead of downloading.
+- `--exclude-family a,b` leaves those families out (matched in rule names,
+  family meta, tags and descriptions), so you can evaluate on malware the
+  knowledge base has never seen.
+- `rag/kb.sqlite` and `rag/downloads/` are git-ignored. Sources and licences:
+  [backend/rag/SOURCES.md](backend/rag/SOURCES.md).
+
+### Running the evaluation
+
+`backend/eval/run_eval.py` runs the generation pipeline directly (a
+temporary database; your data is not touched) for several configurations and
+writes `results.csv`, `summary.md` (a Markdown table for the report) and every
+rule as `.yar` into `backend/eval/out/<timestamp>/`.
+
+```powershell
+python eval/run_eval.py --dry-run         # 2 built-in artifacts, Ollama + template
+python eval/run_eval.py --artifacts path\to\artifacts --benign path\to\clean_files `
+    --samples path\to\samples --configs gemini:structured:rag,gemini:raw:norag,ollama:structured:rag,ollama:raw:norag,template
+```
+
+- A configuration is `provider:mode:rag`: provider `gemini`, `ollama` or
+  `chain`; mode `structured` or `raw`; `rag` or `norag`; or `template`.
+- `--benign`: clean files; any match is a false positive.
+- `--samples`: files to detect; a sample belongs to an artifact when its name
+  starts with the artifact's name (e.g. `emotet1.txt` → `emotet1_dump.bin`).
+- Columns: generated_by, compiled, repaired, latency_s, n_strings, n_dropped,
+  strings_grounded_ratio, condition_type, n_required, rag_sources, self_match,
+  false_positive_hits, detection_hit.
+- Indicators come from the regex extractor by default (deterministic); add
+  `--use-nlp` to use Google NLP as the app does.
+
 ---
 
 ## API endpoints
@@ -220,7 +316,8 @@ All endpoints except register/login need `Authorization: Bearer <token>`.
 | POST | `/auth/register` | Create an analyst account (rate-limited) |
 | POST | `/auth/login` | Log in, returns a JWT access token (rate-limited, lockout) |
 | GET | `/auth/me` | Current user, with role and status from the database |
-| POST | `/artifacts/upload` | Upload a text artifact; extracts indicators, generates and validates a rule (version 1) |
+| POST | `/auth/change-password` | Change your own password; signs out other sessions, returns a new token |
+| POST | `/artifacts/upload` | Upload a text artifact; extracts indicators, generates and validates a rule (version 1) with rationale, RAG sources and ATT&CK hints |
 | GET | `/artifacts` | List my artifacts with rule status; filters `q`, `status`, `generated_by`, `date_from`, `date_to` |
 | GET | `/artifacts/{artifact_id}/rule` | The artifact's rule, indicators and checklist items |
 | PUT | `/rules/{rule_id}` | Save an edited rule as a new version (422 if it doesn't compile) |
@@ -256,6 +353,11 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `GEMINI_FALLBACK_MODEL` | empty | Optional second Gemini model |
 | `GEMINI_TIMEOUT` / `GEMINI_TOTAL_BUDGET` | `90` / `90` | Seconds per Gemini request / for all Gemini attempts |
 | `OLLAMA_ENABLED`, `OLLAMA_URL`, `OLLAMA_MODEL` | `true`, `http://127.0.0.1:11434`, `qwen2.5-coder:3b` | Local backup model |
+| `OLLAMA_NUM_CTX` | `6144` | Ollama context size (6144 fits fully on a 4 GB GPU with the 3B model) |
+| `STRUCTURED_OUTPUT` | `true` | JSON output + rule builder; `false` = old raw-YARA prompt |
+| `RAG_ENABLED` | `true` | Add similar knowledge-base rules to the prompt |
+| `RAG_TOP_K` / `RAG_MIN_SCORE` | `3` / `0.5` | How many similar rules, and the minimum cosine similarity |
+| `RAG_KB_PATH` / `RAG_EMBED_MODEL` | `backend/rag/kb.sqlite` / `nomic-embed-text` | Knowledge base file and Ollama embedding model |
 | `GCP_NLP_API_KEY` | – | Google NLP; without it indicators come from regex |
 | `MAX_UPLOAD_MB` | `5` | Largest accepted upload |
 | `ALLOWED_EXTENSIONS` | `txt,log,json,csv,xml,md` | Accepted upload types (keep the frontend picker in sync) |
@@ -275,7 +377,11 @@ database, their own test-only secrets, and never call Gemini or Ollama):
 python test_indicators.py
 python test_phase1.py
 python test_phase2a.py
+python test_phase2b.py
 ```
+
+`test_phase2b.py` uses a fake Ollama and a tiny fake knowledge base, so it
+needs neither Ollama nor `rag/kb.sqlite`.
 
 They also run under `pytest` if you install it (`python -m pytest`). For the frontend:
 
