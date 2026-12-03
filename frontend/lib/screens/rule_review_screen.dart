@@ -2,23 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/api_service.dart';
 import '../services/file_download.dart';
+import 'automated_review_panel.dart';
 import 'strength_panel.dart';
 
 const _bg = Color(0xFF0D1B2A);
 const _panel = Color(0xFF112240);
 const _cyan = Color(0xFF00D4FF);
 const _green = Color(0xFF00FF88);
-
-// Used until the server sends its list (it checks the same items on approve)
-const _defaultChecklist = [
-  'Rule name is descriptive',
-  'Strings section is relevant',
-  'Condition logic is correct',
-  'No false positive risk detected',
-  'Meta information is complete',
-  'Rule compiles without errors',
-];
-const _compilesItem = 'Rule compiles without errors';
+const _minJustification = 10;   // the server checks the same length
 
 class RuleReviewScreen extends StatefulWidget {
   final int artifactId;
@@ -41,8 +32,11 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   Map<String, dynamic>? _rule;
   Map<String, dynamic> _artifact = {};
   List<Map<String, dynamic>> _indicators = [];
-  List<String> _checklistItems = _defaultChecklist;
-  Map<String, bool> _checklist = {};
+  // Environment 1 result for the current version (GET /rules/{id}/validation)
+  Map<String, dynamic>? _validation;
+  bool _revalidating = false;
+  bool _reviewed = false;   // "I reviewed the automated results"
+  final Map<String, TextEditingController> _justifications = {};
   bool _loading = true;
   String? _loadError;
 
@@ -60,9 +54,14 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   bool get _isValid => _rule?['is_valid'] == 1 || _rule?['is_valid'] == true;
   bool get _approved => _rule?['status'] == 'approved';
   int get _ruleId => _rule!['id'] as int;
-  int get _checklistScore => _checklist.values.where((v) => v).length;
-  bool get _checklistComplete =>
-      _checklistItems.every((item) => _checklist[item] == true);
+
+  List<Map<String, dynamic>> get _rows => AutomatedReviewPanel.maps(_validation?['checklist']);
+  List<Map<String, dynamic>> get _warnRows =>
+      _rows.where((r) => r['status'] == 'warn').toList();
+  bool get _hasFail => _rows.any((r) => r['status'] == 'fail');
+  bool get _validationUsable => _validation != null && _validation!['stale'] != true;
+  bool get _allJustified => _warnRows.every(
+      (r) => (_justifications[r['id']]?.text.trim().length ?? 0) >= _minJustification);
 
   @override
   void initState() {
@@ -75,8 +74,18 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   void dispose() {
     _editor.dispose();
     _note.dispose();
+    for (final c in _justifications.values) {
+      c.dispose();
+    }
     super.dispose();
   }
+
+  TextEditingController _justification(String rowId) =>
+      _justifications.putIfAbsent(rowId, () {
+        final c = TextEditingController();
+        c.addListener(() => setState(() {}));
+        return c;
+      });
 
   Future<void> _fetchRule() async {
     try {
@@ -85,8 +94,9 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
       setState(() {
         _artifact = Map<String, dynamic>.from(d['artifact'] ?? {});
         _indicators = List<Map<String, dynamic>>.from(d['indicators'] ?? []);
-        _checklistItems = List<String>.from(
-            d['checklist_items'] ?? _defaultChecklist);
+        _validation = d['validation'] == null
+            ? null
+            : Map<String, dynamic>.from(d['validation']);
         _applyRule(Map<String, dynamic>.from(d['rule']));
         _loading = false;
       });
@@ -124,17 +134,41 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
     }
   }
 
-  // Shows a rule from the server and resets the checklist: an approved rule
-  // keeps its ticks, any new version must be reviewed again.
+  Future<void> _loadValidation() async {
+    if (_rule == null) return;
+    try {
+      final v = await ApiService.getRuleValidation(_ruleId);
+      if (mounted) setState(() => _validation = v);
+    } catch (_) {
+      // the rule is still shown; Re-validate can fetch it again
+    }
+  }
+
+  Future<void> _revalidate() async {
+    setState(() => _revalidating = true);
+    try {
+      final v = await ApiService.validateRule(_ruleId);
+      if (!mounted) return;
+      setState(() {
+        _validation = v;
+        _reviewed = false;   // new results: review them again
+      });
+      _snack('Validation ${'${v['status']}'.toUpperCase()}');
+      _loadIntel();
+    } catch (e) {
+      if (mounted) _snack('$e', error: true);
+    } finally {
+      if (mounted) setState(() => _revalidating = false);
+    }
+  }
+
+  // Shows a rule from the server. Any new version must be reviewed again.
   void _applyRule(Map<String, dynamic> rule) {
     _rule = rule;
     _savedText = rule['rule_text'] ?? '';
     _editor.text = _savedText;
     _compileError = null;
-    _checklist = {
-      for (final item in _checklistItems)
-        item: _approved || (item == _compilesItem && _isValid),
-    };
+    _reviewed = false;
   }
 
   void _snack(String message, {bool error = false}) {
@@ -163,7 +197,8 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
         _note.clear();
       });
       _snack(r['message'] ?? 'Saved');
-      _loadIntel();   // the server re-analysed the edited rule
+      _loadIntel();        // the server re-analysed the edited rule
+      _loadValidation();   // and validated the new version
     } on ApiException catch (e) {
       if (!mounted) return;
       if (e.statusCode == 422) {
@@ -181,7 +216,10 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   Future<void> _approve() async {
     setState(() => _approving = true);
     try {
-      final r = await ApiService.approveRule(_ruleId, _checklist);
+      final r = await ApiService.approveRule(_ruleId, _reviewed, {
+        for (final row in _warnRows)
+          '${row['id']}': _justification('${row['id']}').text.trim(),
+      });
       if (!mounted) return;
       setState(() => _applyRule(Map<String, dynamic>.from(r['rule'])));
       _snack('Rule approved');
@@ -310,6 +348,13 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
                 ],
                 const SizedBox(height: 12),
                 _buildSaveRow(),
+                const SizedBox(height: 20),
+                AutomatedReviewPanel(
+                  validation: _validation,
+                  ruleText: _savedText,
+                  revalidating: _revalidating,
+                  onRevalidate: _revalidate,
+                ),
                 const SizedBox(height: 20),
                 if (_intel != null) ...[
                   StrengthPanel(
@@ -526,7 +571,29 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   bool get _hasExplanation =>
       (_rule?['rationale'] as String?)?.isNotEmpty == true ||
       _listOf('rag_sources').isNotEmpty ||
-      _listOf('attack_techniques').isNotEmpty;
+      _listOf('attack_techniques').isNotEmpty ||
+      _listOf('observed_behaviours').isNotEmpty;
+
+  Widget _techniqueChips(List<Map<String, dynamic>> techniques, Color color) => Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        children: techniques.map((t) => Tooltip(
+              // evidence is a list of strings (Phase 2B) or of
+              // {string_id, value} objects (Phase 2C+)
+              message: 'Evidence: '
+                  '${(t['evidence'] as List? ?? []).map((e) => e is Map ? e['value'] : e).join(', ')}',
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: color.withValues(alpha: 0.4)),
+                ),
+                child: Text('${t['id']}  ${t['name']}',
+                    style: TextStyle(color: color, fontSize: 11)),
+              ),
+            )).toList(),
+      );
 
   // "Why this rule": the model's rationale, the knowledge-base rules it was
   // shown as examples (RAG), and ATT&CK techniques suggested by the APIs.
@@ -588,32 +655,17 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
           ],
           if (techniques.isNotEmpty) ...[
             const SizedBox(height: 12),
-            const Text('MITRE ATT&CK hints (from APIs and strings in the artifact):',
+            const Text('Detected techniques (evidence is a string in the rule; in its meta):',
                 style: TextStyle(color: Colors.white54, fontSize: 12)),
             const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: techniques.map((t) => Tooltip(
-                    // evidence is a list of strings (Phase 2B) or of
-                    // {string_id, value} objects (Phase 2C)
-                    message: 'Evidence: '
-                        '${(t['evidence'] as List? ?? []).map((e) => e is Map ? e['value'] : e).join(', ')}',
-                    child: Container(
-                      padding:
-                          const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: Colors.purpleAccent.withValues(alpha: 0.08),
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(
-                            color: Colors.purpleAccent.withValues(alpha: 0.4)),
-                      ),
-                      child: Text('${t['id']}  ${t['name']}',
-                          style: const TextStyle(
-                              color: Colors.purpleAccent, fontSize: 11)),
-                    ),
-                  )).toList(),
-            ),
+            _techniqueChips(techniques, Colors.purpleAccent),
+          ],
+          if (_listOf('observed_behaviours').isNotEmpty) ...[
+            const SizedBox(height: 12),
+            const Text('Observed behaviours (evidence only in the artifact; not in the rule):',
+                style: TextStyle(color: Colors.white54, fontSize: 12)),
+            const SizedBox(height: 6),
+            _techniqueChips(_listOf('observed_behaviours'), Colors.blueGrey.shade200),
           ],
         ],
       ),
@@ -672,9 +724,13 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
     );
   }
 
+  // The right-hand panel: the automated checklist rows, a justification box
+  // for each WARN row, the "I reviewed" tick and Approve / Export. An approved
+  // rule shows the checklist its approval was based on (or, for rules
+  // approved before Phase 3A, the old manual ticks).
   Widget _buildReviewPanel() {
-    final canApprove =
-        !_approved && !_dirty && _isValid && _checklistComplete && !_approving;
+    final canApprove = !_approved && !_dirty && _isValid && _validationUsable &&
+        !_hasFail && _reviewed && _allJustified && !_approving;
     String? approveHint;
     if (_approved) {
       approveHint = 'Edits will send the rule back to draft.';
@@ -682,8 +738,16 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
       approveHint = 'Save your changes before approving.';
     } else if (!_isValid) {
       approveHint = 'The rule must compile before it can be approved.';
-    } else if (!_checklistComplete) {
-      approveHint = 'Complete all checklist items to approve.';
+    } else if (_validation == null) {
+      approveHint = 'Validate the rule first (Re-validate).';
+    } else if (_validation!['stale'] == true) {
+      approveHint = 'The rule changed: re-validate before approving.';
+    } else if (_hasFail) {
+      approveHint = 'Fix the FAIL rows; a failing rule cannot be approved.';
+    } else if (!_allJustified) {
+      approveHint = 'Justify each warning (at least $_minJustification characters).';
+    } else if (!_reviewed) {
+      approveHint = 'Confirm that you reviewed the automated results.';
     }
 
     return Container(
@@ -696,51 +760,68 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text('Analyst Review Checklist',
+          const Text('Review & approve',
               style: TextStyle(
                   color: Colors.white,
                   fontWeight: FontWeight.bold,
                   fontSize: 15)),
           const SizedBox(height: 4),
-          const Text('Review the rule before approving for deployment.',
+          const Text('The checks are automated; you decide. FAIL blocks approval, '
+              'each WARN needs your justification.',
               style: TextStyle(color: Colors.white38, fontSize: 11)),
-          const SizedBox(height: 16),
-
-          // Score bar
-          Row(children: [
-            Text('$_checklistScore/${_checklistItems.length}',
-                style: const TextStyle(
-                    color: _cyan, fontWeight: FontWeight.bold)),
-            const SizedBox(width: 8),
-            Expanded(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(4),
-                child: LinearProgressIndicator(
-                  value: _checklistScore / _checklistItems.length,
-                  backgroundColor: Colors.white12,
-                  valueColor: AlwaysStoppedAnimation(
-                      _checklistComplete ? _green : _cyan),
-                  minHeight: 6,
-                ),
-              ),
+          const SizedBox(height: 14),
+          if (_approved)
+            ..._approvedSnapshot()
+          else ...[
+            ..._rows.map((r) => Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Icon(statusIcon(r['status']), color: statusColor(r['status']), size: 16),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text('${r['label']}',
+                          style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                    ),
+                  ]),
+                )),
+            if (_warnRows.isNotEmpty && !_hasFail) ...[
+              const SizedBox(height: 10),
+              const Text('Justify each warning:',
+                  style: TextStyle(color: Colors.white54, fontSize: 12)),
+              const SizedBox(height: 6),
+              ..._warnRows.map((r) => Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: TextField(
+                      controller: _justification('${r['id']}'),
+                      maxLines: 2,
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        labelText: '${r['label']}',
+                        labelStyle: const TextStyle(color: Colors.amberAccent, fontSize: 11),
+                        hintText: 'Why is this acceptable?',
+                        hintStyle: const TextStyle(color: Colors.white24, fontSize: 11),
+                        enabledBorder: const OutlineInputBorder(
+                            borderSide: BorderSide(color: Colors.white24)),
+                        focusedBorder: const OutlineInputBorder(
+                            borderSide: BorderSide(color: Colors.amberAccent)),
+                      ),
+                    ),
+                  )),
+            ],
+            CheckboxListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              title: const Text('I reviewed the automated results',
+                  style: TextStyle(color: Colors.white70, fontSize: 13)),
+              value: _reviewed,
+              activeColor: _cyan,
+              checkColor: _bg,
+              onChanged: _validationUsable && !_hasFail
+                  ? (v) => setState(() => _reviewed = v ?? false)
+                  : null,
             ),
-          ]),
-          const SizedBox(height: 16),
-
-          ..._checklistItems.map((k) => CheckboxListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: Text(k,
-                    style:
-                        const TextStyle(color: Colors.white70, fontSize: 13)),
-                value: _checklist[k] ?? false,
-                activeColor: _cyan,
-                checkColor: _bg,
-                // approved rules keep their checklist until edited
-                onChanged: _approved
-                    ? null
-                    : (v) => setState(() => _checklist[k] = v ?? false),
-              )),
+          ],
 
           const SizedBox(height: 12),
           const Divider(color: Colors.white12),
@@ -816,6 +897,51 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
         ],
       ),
     );
+  }
+
+  // What an approval was based on: the automated rows with the analyst's
+  // justifications (Phase 3A), or the old manually ticked items.
+  List<Widget> _approvedSnapshot() {
+    final snap = _rule?['checklist'];
+    if (snap is Map && snap['format'] == 'automated-v1') {
+      final rows = AutomatedReviewPanel.maps(snap['rows']);
+      return [
+        Text('Approved on validation #${snap['validation_id']} '
+            '(version ${snap['validated_version']}, ${snap['validation_status']})',
+            style: const TextStyle(color: Colors.white54, fontSize: 11)),
+        const SizedBox(height: 8),
+        ...rows.map((r) => Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Icon(statusIcon(r['status']), color: statusColor(r['status']), size: 16),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                      '${r['label']}'
+                      '${r['justification'] != null ? '\n“${r['justification']}”' : ''}',
+                      style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                ),
+              ]),
+            )),
+      ];
+    }
+    if (snap is Map) {
+      // approved before Phase 3A: the manual checklist
+      return [
+        const Text('Manual checklist (approved before automated review):',
+            style: TextStyle(color: Colors.white54, fontSize: 11)),
+        const SizedBox(height: 6),
+        ...snap.entries.map((e) => Row(children: [
+              Icon(e.value == true ? Icons.check_box : Icons.check_box_outline_blank,
+                  color: _cyan, size: 16),
+              const SizedBox(width: 8),
+              Expanded(
+                  child: Text('${e.key}',
+                      style: const TextStyle(color: Colors.white70, fontSize: 12))),
+            ])),
+      ];
+    }
+    return const [];
   }
 
   // Shows which model wrote the rule, e.g. "gemini:gemini-3.6-flash",

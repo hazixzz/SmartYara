@@ -1,0 +1,265 @@
+import 'package:flutter/material.dart';
+
+const _panel = Color(0xFF112240);
+const _cyan = Color(0xFF00D4FF);
+const _green = Color(0xFF00FF88);
+
+Color statusColor(String? status) => switch (status) {
+      'pass' => _green,
+      'warn' => Colors.amberAccent,
+      'fail' => Colors.redAccent,
+      _ => Colors.white54,
+    };
+
+IconData statusIcon(String? status) => switch (status) {
+      'pass' => Icons.check_circle,
+      'warn' => Icons.warning_amber_rounded,
+      'fail' => Icons.cancel,
+      _ => Icons.info_outline,
+    };
+
+// The "Automated review" panel on Rule Review: Environment 1's result for the
+// current version - overall status, calibrated confidence, the checklist rows
+// (expand for details), and each YARA rule in the version (e.g. the binary
+// rule and its companion ransom-note rule) with its own checks.
+class AutomatedReviewPanel extends StatelessWidget {
+  final Map<String, dynamic>? validation;
+  final String ruleText;
+  final bool revalidating;
+  final VoidCallback onRevalidate;
+
+  const AutomatedReviewPanel({
+    super.key,
+    required this.validation,
+    required this.ruleText,
+    required this.revalidating,
+    required this.onRevalidate,
+  });
+
+  static List<Map<String, dynamic>> maps(dynamic list) =>
+      List<Map<String, dynamic>>.from(
+          (list as List? ?? []).map((e) => Map<String, dynamic>.from(e)));
+
+  @override
+  Widget build(BuildContext context) {
+    final v = validation;
+    final report = Map<String, dynamic>.from(v?['report'] ?? {});
+    final rows = maps(v?['checklist']);
+    final rules = maps(report['rules']);
+    final confidence = Map<String, dynamic>.from(report['confidence'] ?? {});
+    final stale = v?['stale'] == true;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: _panel,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            const Icon(Icons.fact_check_outlined, color: _cyan, size: 18),
+            const SizedBox(width: 8),
+            const Text('Automated review',
+                style: TextStyle(
+                    color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15)),
+            const SizedBox(width: 10),
+            if (v != null) _statusChip(v['status'] as String?),
+            const Spacer(),
+            TextButton.icon(
+              onPressed: revalidating ? null : onRevalidate,
+              icon: revalidating
+                  ? const SizedBox(
+                      width: 12, height: 12,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: _cyan))
+                  : const Icon(Icons.replay, size: 16, color: _cyan),
+              label: const Text('Re-validate', style: TextStyle(color: _cyan)),
+            ),
+          ]),
+          if (v == null)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text('Not validated yet. Press Re-validate.',
+                  style: TextStyle(color: Colors.white54, fontSize: 12)),
+            )
+          else ...[
+            Text(
+                'Environment 1 (static) on version ${v['version']}, '
+                '${v['created'] ?? ''} UTC'
+                '${v['created_by'] != null ? ' by ${v['created_by']}' : ''}',
+                style: const TextStyle(color: Colors.white38, fontSize: 11)),
+            if (stale)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                    'The rule changed after this validation: re-validate before approving.',
+                    style: TextStyle(color: Colors.orangeAccent.shade100, fontSize: 12)),
+              ),
+            const SizedBox(height: 10),
+            _confidenceLine(confidence),
+            const SizedBox(height: 10),
+            ...rows.map(_row),
+            if (rules.length > 1) ...[
+              const SizedBox(height: 14),
+              _RuleTabs(rules: rules, ruleText: ruleText),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _statusChip(String? status) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        decoration: BoxDecoration(
+          color: statusColor(status).withValues(alpha: 0.12),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: statusColor(status).withValues(alpha: 0.6)),
+        ),
+        child: Text((status ?? '?').toUpperCase(),
+            style: TextStyle(
+                color: statusColor(status), fontSize: 11, fontWeight: FontWeight.bold)),
+      );
+
+  Widget _confidenceLine(Map<String, dynamic> c) {
+    final level = c['level'] as String?;
+    final color = switch (level) {
+      'high' => _green,
+      'medium' => Colors.amberAccent,
+      'low' => Colors.redAccent,
+      _ => Colors.white54,
+    };
+    return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text('Confidence: ${level ?? '?'}',
+          style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 12)),
+      const SizedBox(width: 8),
+      Expanded(
+          child: Text('${c['reason'] ?? ''}',
+              style: const TextStyle(color: Colors.white54, fontSize: 12))),
+    ]);
+  }
+
+  Widget _row(Map<String, dynamic> r) {
+    final details = maps(r['details']);
+    return Theme(
+      data: ThemeData.dark().copyWith(dividerColor: Colors.transparent),
+      child: ExpansionTile(
+        dense: true,
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: const EdgeInsets.only(left: 28, bottom: 8),
+        leading: Icon(statusIcon(r['status']), color: statusColor(r['status']), size: 18),
+        title: Text('${r['label']}',
+            style: const TextStyle(color: Colors.white, fontSize: 13)),
+        subtitle: Text('${r['reason'] ?? ''}',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: statusColor(r['status']).withValues(alpha: 0.8),
+                fontSize: 11)),
+        children: [
+          if (details.isEmpty)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text('${r['reason'] ?? ''}',
+                  style: const TextStyle(color: Colors.white54, fontSize: 11)),
+            ),
+          ...details.map((d) => Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Icon(statusIcon(d['status']), color: statusColor(d['status']), size: 13),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: SelectableText('${d['check']}: ${d['reason']}',
+                        style: const TextStyle(color: Colors.white60, fontSize: 11)),
+                  ),
+                ]),
+              )),
+        ],
+      ),
+    );
+  }
+}
+
+// One tab per YARA rule in the version (main rule, companion ransom-note
+// rule), each with its text and its own checks.
+class _RuleTabs extends StatelessWidget {
+  final List<Map<String, dynamic>> rules;
+  final String ruleText;
+
+  const _RuleTabs({required this.rules, required this.ruleText});
+
+  // The text of one rule in the version: from its "rule" line to the next one.
+  String _textOf(String name) {
+    final starts = RegExp(r'(^|\n)[ \t]*rule\s+(\w+)').allMatches(ruleText).toList();
+    final i = starts.indexWhere((m) => m.group(2) == name);
+    if (i == -1) return '';
+    final end = i + 1 < starts.length ? starts[i + 1].start : ruleText.length;
+    return ruleText.substring(starts[i].start, end).trim();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return DefaultTabController(
+      length: rules.length,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        TabBar(
+          isScrollable: true,
+          labelColor: _cyan,
+          unselectedLabelColor: Colors.white54,
+          indicatorColor: _cyan,
+          tabs: rules
+              .map((r) => Tab(
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(statusIcon(r['status']), color: statusColor(r['status']), size: 14),
+                      const SizedBox(width: 6),
+                      Text(r['label'] == 'note'
+                          ? 'Ransom-note rule'
+                          : r['label'] == 'main' ? 'Main rule' : '${r['name']}'),
+                    ]),
+                  ))
+              .toList(),
+        ),
+        SizedBox(
+          height: 360,
+          child: TabBarView(
+            children: rules.map((r) {
+              final checks = AutomatedReviewPanel.maps(r['checks']);
+              return SingleChildScrollView(
+                padding: const EdgeInsets.only(top: 10),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('${r['name']}  ·  target ${r['target_type'] ?? 'unknown'}  ·  '
+                      'confidence ${r['confidence'] ?? '?'}',
+                      style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                  const SizedBox(height: 6),
+                  ...checks.map((c) => Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Icon(statusIcon(c['status']), color: statusColor(c['status']),
+                              size: 14),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text('${c['name']}: ${c['reason']}',
+                                style: const TextStyle(color: Colors.white60, fontSize: 11)),
+                          ),
+                        ]),
+                      )),
+                  const SizedBox(height: 8),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    color: Colors.black26,
+                    child: SelectableText(_textOf('${r['name']}'),
+                        style: const TextStyle(
+                            color: Colors.white70, fontFamily: 'monospace', fontSize: 11)),
+                  ),
+                ]),
+              );
+            }).toList(),
+          ),
+        ),
+      ]),
+    );
+  }
+}

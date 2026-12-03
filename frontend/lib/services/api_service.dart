@@ -181,15 +181,38 @@ class ApiService {
     throw _error(response, 'Failed to restore version');
   }
 
+  // Approves the current version: the analyst confirms they reviewed the
+  // automated checklist and justifies every WARN row (row id -> text).
   static Future<Map<String, dynamic>> approveRule(
-      int ruleId, Map<String, bool> checklist) async {
+      int ruleId, bool reviewed, Map<String, String> justifications) async {
     final response = await http.post(
       Uri.parse('$baseUrl/rules/$ruleId/approve'),
       headers: await _authHeaders(json: true),
-      body: jsonEncode({'checklist': checklist}),
+      body: jsonEncode({'reviewed': reviewed, 'justifications': justifications}),
     );
     if (response.statusCode == 200) return jsonDecode(response.body);
     throw _error(response, 'Failed to approve rule');
+  }
+
+  // The latest Environment 1 report and automated checklist for a rule.
+  static Future<Map<String, dynamic>?> getRuleValidation(int ruleId) async {
+    final response = await http.get(
+      Uri.parse('$baseUrl/rules/$ruleId/validation'),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode == 200) return jsonDecode(response.body);
+    if (response.statusCode == 404) return null;   // not validated yet
+    throw _error(response, 'Failed to load the validation');
+  }
+
+  // Re-runs the analysis and Environment 1 on the rule's current version.
+  static Future<Map<String, dynamic>> validateRule(int ruleId) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/rules/$ruleId/validate'),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode == 200) return jsonDecode(response.body);
+    throw _error(response, 'Failed to re-validate the rule');
   }
 
   // Strength analysis of a rule: strings (kind, tier, threat-intel verdict,

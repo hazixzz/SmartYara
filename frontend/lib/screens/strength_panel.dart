@@ -54,6 +54,8 @@ class StrengthPanel extends StatelessWidget {
         (intel['strings'] as List? ?? []).map((e) => Map<String, dynamic>.from(e)));
     final mitre = List<Map<String, dynamic>>.from(
         (intel['mitre'] as List? ?? []).map((e) => Map<String, dynamic>.from(e)));
+    final observed = List<Map<String, dynamic>>.from(
+        (intel['observed'] as List? ?? []).map((e) => Map<String, dynamic>.from(e)));
     final family = Map<String, dynamic>.from(intel['target_family'] ?? {});
     final scan = Map<String, dynamic>.from(intel['benign_scan'] ?? {});
 
@@ -94,7 +96,8 @@ class StrengthPanel extends StatelessWidget {
             _badge('FP risk: ${intel['fp_risk'] ?? '?'}', levelColor(intel['fp_risk']),
                 intel['fp_risk_reason']),
             _badge('Confidence: ${intel['confidence'] ?? '?'}',
-                levelColor(intel['confidence'], goodIsHigh: true), null),
+                levelColor(intel['confidence'], goodIsHigh: true),
+                intel['confidence_reason'] as String?),
             _badge('Target: ${intel['target_type'] ?? 'unknown'}', _cyan,
                 intel['target_type_reason']),
             if (family['name'] != null)
@@ -116,10 +119,17 @@ class StrengthPanel extends StatelessWidget {
           const SizedBox(height: 14),
           _sectionTitle('Strings'),
           _stringsTable(strings),
-          if (mitre.isNotEmpty) ...[
-            const SizedBox(height: 14),
-            _sectionTitle('MITRE ATT&CK (from the rule\'s own strings)'),
+          const SizedBox(height: 14),
+          _sectionTitle('Detected techniques (evidence is a string in the rule)'),
+          if (mitre.isEmpty)
+            const Text('None: no string in the rule proves a technique.',
+                style: TextStyle(color: Colors.white38, fontSize: 12))
+          else
             _mitreTable(mitre),
+          if (observed.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            _sectionTitle('Observed behaviours (only in the artifact; never in the rule\'s meta)'),
+            _mitreTable(observed),
           ],
           for (final n in List<String>.from(intel['mitre_notes'] ?? []))
             Text(n, style: const TextStyle(color: Colors.white38, fontSize: 11)),
