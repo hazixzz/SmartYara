@@ -8,3 +8,4 @@ yara-python==4.5.0
 python-dotenv==1.2.2
 bcrypt==5.0.0
 slowapi==0.1.10
+cryptography==48.0.0

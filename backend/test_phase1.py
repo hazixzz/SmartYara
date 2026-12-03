@@ -92,7 +92,8 @@ def test_path_traversal_filename_is_stored_safely():
     new_files = set(os.listdir(main.UPLOAD_DIR)) - before
     assert len(new_files) == 1
     stored = new_files.pop()
-    assert stored.endswith(".txt") and len(stored) == 32 + 4   # uuid4 hex + ".txt"
+    # uuid4 hex + ".txt" + ".enc" (files are stored encrypted since Phase 2A)
+    assert stored.endswith(".txt.enc") and len(stored) == 32 + 4 + 4
     conn = main.get_db()
     path = conn.execute("SELECT filepath FROM artifacts WHERE id=?",
                         (r.json()["artifact_id"],)).fetchone()[0]

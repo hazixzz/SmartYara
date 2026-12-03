@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from datetime import datetime, timedelta
 from typing import Optional
 from dotenv import load_dotenv
+from cryptography.fernet import Fernet, InvalidToken
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -15,6 +16,8 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 # ── Startup checks: refuse to run with weak or missing secrets ───────────────
 GENERATE_SECRET_CMD = 'python -c "import secrets; print(secrets.token_urlsafe(48))"'
+GENERATE_FERNET_CMD = ('python -c "from cryptography.fernet import Fernet; '
+                       'print(Fernet.generate_key().decode())"')
 # Old placeholders that must never sign real tokens
 WEAK_SECRET_KEYS = {"smartyara-secret-change-in-prod",
                     "smartyara-change-this-in-production"}
@@ -32,7 +35,21 @@ def startup_config_errors() -> list[str]:
                       f"need at least {MIN_SECRET_KEY_LENGTH}).")
     if errors:
         errors.append(f"Generate one with:  {GENERATE_SECRET_CMD}\n"
-                      f"and put it in backend/.env as SECRET_KEY=<value>")
+                      f"  and put it in backend/.env as SECRET_KEY=<value>")
+    fernet_key = os.getenv("UPLOAD_ENCRYPTION_KEY", "")
+    fernet_problem = None
+    if not fernet_key:
+        fernet_problem = "UPLOAD_ENCRYPTION_KEY is missing (uploaded files are encrypted with it)."
+    else:
+        try:
+            Fernet(fernet_key)
+        except (ValueError, TypeError):
+            fernet_problem = "UPLOAD_ENCRYPTION_KEY is not a valid Fernet key."
+    if fernet_problem:
+        errors += [fernet_problem,
+                   f"Generate one with:  {GENERATE_FERNET_CMD}\n"
+                   f"  and put it in backend/.env as UPLOAD_ENCRYPTION_KEY=<value>\n"
+                   f"  Keep a safe copy: without it, encrypted uploads can't be read."]
     return errors
 
 _config_errors = startup_config_errors()
@@ -71,6 +88,10 @@ OLLAMA_NUM_CTX  = 4096   # small context keeps a 3B model fully on a 4 GB GPU
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "uploads")
 DB_PATH    = os.getenv("DB_PATH", "smartyara.db")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+# Uploaded files are stored encrypted (misuse case: exfiltrating artifacts)
+FERNET = Fernet(os.environ["UPLOAD_ENCRYPTION_KEY"])
+ENCRYPTED_SUFFIX = ".enc"
 
 # Upload checks (misuse case: uploading a malicious file)
 ALLOWED_EXTENSIONS = [e.strip().lower().lstrip(".") for e in
@@ -359,7 +380,64 @@ def audit_now(action: str, **kwargs):
 def client_ip(request: Optional[Request]) -> Optional[str]:
     return request.client.host if request and request.client else None
 
+# ── Encryption at rest ───────────────────────────────────────────────────────
+def write_encrypted(path: str, content: bytes):
+    """Write `content` encrypted, via a temp file, so a half-written file never
+    replaces a good one. The plaintext never touches the disk."""
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(FERNET.encrypt(content))
+    os.replace(tmp, path)
+
+def read_artifact_bytes(filepath: str) -> bytes:
+    """An uploaded artifact's original bytes (decrypted if stored encrypted)."""
+    with open(filepath, "rb") as f:
+        data = f.read()
+    if not filepath.endswith(ENCRYPTED_SUFFIX):
+        return data   # a file from before encryption that wasn't migrated yet
+    try:
+        return FERNET.decrypt(data)
+    except InvalidToken:
+        raise RuntimeError(f"Can't decrypt {os.path.basename(filepath)}: "
+                           f"UPLOAD_ENCRYPTION_KEY is not the key it was encrypted with")
+
+def encrypt_existing_uploads() -> int:
+    """One-off migration: encrypt plain files left in UPLOAD_DIR from before
+    encryption existed. For each file: write <name>.enc, check it decrypts to
+    the same bytes, point the DB at it, and only then delete the plain file.
+    Safe to run again; files already ending in .enc are skipped."""
+    conn = get_db()
+    paths_by_name = {}
+    for row in conn.execute("SELECT id, filepath FROM artifacts"):
+        paths_by_name.setdefault(os.path.basename(row["filepath"]), []).append(row)
+    done = 0
+    for name in sorted(os.listdir(UPLOAD_DIR)):
+        path = os.path.join(UPLOAD_DIR, name)
+        if not os.path.isfile(path) or name.endswith((ENCRYPTED_SUFFIX, ".tmp")):
+            continue
+        with open(path, "rb") as f:
+            plain = f.read()
+        enc_path = path + ENCRYPTED_SUFFIX
+        write_encrypted(enc_path, plain)
+        with open(enc_path, "rb") as f:
+            if FERNET.decrypt(f.read()) != plain:
+                os.remove(enc_path)
+                raise RuntimeError(f"Encrypting {name} failed verification; left it unchanged")
+        for row in paths_by_name.get(name, []):
+            conn.execute("UPDATE artifacts SET filepath=? WHERE id=?",
+                         (row["filepath"] + ENCRYPTED_SUFFIX, row["id"]))
+        conn.commit()
+        os.remove(path)
+        done += 1
+    if done:
+        audit(conn, "uploads_encrypted", details={"files": done})
+        conn.commit()
+        print(f"[encrypt] encrypted {done} existing upload(s) in {UPLOAD_DIR}")
+    conn.close()
+    return done
+
 init_db()
+encrypt_existing_uploads()
 
 # ── Rate limiting (misuse case: brute-force login) ───────────────────────────
 LOGIN_RATE_LIMIT    = os.getenv("LOGIN_RATE_LIMIT", "5/minute")      # per IP
@@ -920,12 +998,10 @@ async def upload_artifact(request: Request, file: UploadFile = File(...),
         audit_now("upload_rejected", user=user, request=request,
                   details={"filename": display_name, "reason": e.detail})
         raise
-    filehash = hashlib.sha256(content).hexdigest()
+    filehash = hashlib.sha256(content).hexdigest()   # of the plaintext
     # never build the path from the client's filename
-    filepath = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}.{ext}")
-
-    with open(filepath, "wb") as f:
-        f.write(content)
+    filepath = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}.{ext}{ENCRYPTED_SUFFIX}")
+    write_encrypted(filepath, content)
 
     # Decode text
     try:
