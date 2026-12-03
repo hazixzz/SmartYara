@@ -57,6 +57,20 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
+  Future<void> _changePassword() async {
+    final current = TextEditingController();
+    final next = TextEditingController();
+    final message = await showDialog<String>(
+      context: context,
+      builder: (ctx) => _ChangePasswordDialog(current: current, next: next),
+    );
+    current.dispose();
+    next.dispose();
+    if (message != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
   void _openAdmin(Widget screen) async {
     await Navigator.push(context, MaterialPageRoute(builder: (_) => screen));
     _load();
@@ -148,6 +162,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
               Text(_username,
                   style: const TextStyle(color: Colors.white70, fontSize: 14)),
             ]),
+          ),
+          IconButton(
+            icon: const Icon(Icons.key, color: Colors.white54),
+            tooltip: 'Change password',
+            onPressed: _changePassword,
           ),
           IconButton(
             icon: const Icon(Icons.logout, color: Colors.white54),
@@ -333,6 +352,83 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+// Asks for the current and new password; pops with the server's message.
+class _ChangePasswordDialog extends StatefulWidget {
+  final TextEditingController current;
+  final TextEditingController next;
+  const _ChangePasswordDialog({required this.current, required this.next});
+
+  @override
+  State<_ChangePasswordDialog> createState() => _ChangePasswordDialogState();
+}
+
+class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
+  String? _error;
+  bool _saving = false;
+
+  Future<void> _save() async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final message = await ApiService.changePassword(
+          widget.current.text, widget.next.text);
+      if (mounted) Navigator.pop(context, message);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = '$e';
+          _saving = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: const Color(0xFF112240),
+      title: const Text('Change password'),
+      content: SizedBox(
+        width: 360,
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(
+            controller: widget.current,
+            obscureText: true,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: 'Current password'),
+          ),
+          TextField(
+            controller: widget.next,
+            obscureText: true,
+            decoration: const InputDecoration(labelText: 'New password'),
+            onSubmitted: (_) => _save(),
+          ),
+          const Padding(
+            padding: EdgeInsets.only(top: 12),
+            child: Text('You will be signed out everywhere else.',
+                style: TextStyle(color: Colors.white38, fontSize: 12)),
+          ),
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(_error!,
+                  style: const TextStyle(color: Colors.redAccent, fontSize: 12)),
+            ),
+        ]),
+      ),
+      actions: [
+        TextButton(
+            onPressed: _saving ? null : () => Navigator.pop(context),
+            child: const Text('Cancel')),
+        TextButton(
+            onPressed: _saving ? null : _save, child: const Text('Change')),
+      ],
     );
   }
 }

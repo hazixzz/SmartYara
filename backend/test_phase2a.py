@@ -494,6 +494,37 @@ def test_wrong_key_cannot_read_files():
     finally:
         main.FERNET = original
 
+# ── A1. Password changes sign out existing sessions ─────────────────────────
+def test_admin_password_reset_signs_out_old_tokens():
+    h = analyst("reset_me")
+    assert client.get("/artifacts", headers=h).status_code == 200
+    r = client.post(f"/admin/users/{user_id('reset_me')}/reset-password", headers=ADMIN,
+                    json={"new_password": "after-reset-pw"})
+    assert r.status_code == 200
+    r = client.get("/artifacts", headers=h)
+    assert r.status_code == 401 and "password was changed" in r.json()["detail"]
+    h2 = login("reset_me", "after-reset-pw")
+    assert client.get("/artifacts", headers=h2).status_code == 200
+
+def test_own_password_change_signs_out_other_sessions():
+    laptop = analyst("changer")
+    phone = login("changer")
+    r = client.post("/auth/change-password", headers=laptop,
+                    json={"current_password": "wrong", "new_password": "x-new-pw"})
+    assert r.status_code == 400
+    assert client.get("/artifacts", headers=phone).status_code == 200   # nothing changed
+    r = client.post("/auth/change-password", headers=laptop,
+                    json={"current_password": "pw-123456", "new_password": "x-new-pw"})
+    assert r.status_code == 200, r.text
+    fresh = {"Authorization": "Bearer " + r.json()["access_token"]}
+    for old in (laptop, phone):
+        assert client.get("/artifacts", headers=old).status_code == 401
+    assert client.get("/artifacts", headers=fresh).status_code == 200
+    assert "token_version" not in client.get("/auth/me", headers=fresh).json()
+    login("changer", "x-new-pw")
+    actions = [r["action"] for r in audit_rows() if r["username"] == "changer"]
+    assert "password_change_failed" in actions and "password_change" in actions
+
 # keep the tamper test last: it breaks the audit chain on purpose
 _tamper = test_verify_detects_tampering
 del test_verify_detects_tampering

@@ -167,6 +167,7 @@ USER_MIGRATIONS = {
     "last_login":    "TEXT",
     "failed_logins": "INTEGER DEFAULT 0",   # consecutive failures, reset on success
     "locked_until":  "TEXT",                # UTC; login refused until then
+    "token_version": "INTEGER DEFAULT 0",   # bumped on password change: old tokens die
 }
 # Columns added to artifacts for prompt-injection flags
 ARTIFACT_MIGRATIONS = {
@@ -204,7 +205,8 @@ def init_db():
             is_active     INTEGER DEFAULT 1,
             last_login    TEXT,
             failed_logins INTEGER DEFAULT 0,
-            locked_until  TEXT
+            locked_until  TEXT,
+            token_version INTEGER DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS artifacts (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -325,7 +327,10 @@ def verify_password(pw: str, hashed: str) -> bool:
 def create_token(user) -> str:
     # The role is included for the UI only; the server always re-reads the
     # user's current role and status from the DB (see get_current_user)
+    # "tv" (token version) must match users.token_version; changing the
+    # password bumps it, which signs out every token issued before
     payload = {"sub": user["username"], "id": user["id"], "role": user["role"],
+               "tv": user["token_version"] or 0,
                "exp": datetime.utcnow() + timedelta(minutes=TOKEN_EXPIRE_MIN)}
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
@@ -495,14 +500,20 @@ def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
         raise HTTPException(status_code=401, detail="Invalid token")
     conn = get_db()
     user = conn.execute(
-        "SELECT id, username, role, is_active, last_login FROM users WHERE id=?",
+        "SELECT id, username, role, is_active, last_login, token_version FROM users WHERE id=?",
         (payload.get("id"),)).fetchone()
     conn.close()
     if not user:
         raise HTTPException(status_code=401, detail="Invalid token")
     if not user["is_active"]:
         raise HTTPException(status_code=401, detail="Account disabled")
+    # tokens from before this change have no "tv", which counts as version 0
+    if payload.get("tv", 0) != (user["token_version"] or 0):
+        raise HTTPException(status_code=401,
+                            detail="Session ended because the password was changed; "
+                                   "please log in again")
     user = dict(user)
+    del user["token_version"]   # internal; not returned by /auth/me
     user["sub"] = user["username"]   # older code and clients read "sub"
     return user
 
@@ -610,6 +621,34 @@ def login(request: Request, form: OAuth2PasswordRequestForm = Depends()):
         conn.close()
     return {"access_token": create_token(user), "token_type": "bearer",
             "username": user["username"], "role": user["role"]}
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+@app.post("/auth/change-password")
+def change_password(req: ChangePasswordRequest, request: Request,
+                    user=Depends(get_current_user)):
+    """Change your own password. Every existing session (including this
+    one) is signed out; the response carries a fresh token for this session."""
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+        if not verify_password(req.current_password, row["password"]):
+            audit(conn, "password_change_failed", user=user, request=request,
+                  target=("user", user["id"]), details={"reason": "wrong current password"})
+            conn.commit()
+            raise HTTPException(status_code=400, detail="Current password is incorrect")
+        _check_credentials(row["username"], req.new_password)
+        conn.execute("UPDATE users SET password=?, token_version=COALESCE(token_version, 0)+1 "
+                     "WHERE id=?", (hash_password(req.new_password), user["id"]))
+        audit(conn, "password_change", user=user, request=request, target=("user", user["id"]))
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+    finally:
+        conn.close()
+    return {"message": "Password changed; other sessions have been signed out",
+            "access_token": create_token(row), "token_type": "bearer"}
 
 @app.get("/auth/me")
 def me(user=Depends(get_current_user)):
@@ -1519,7 +1558,9 @@ def admin_reset_password(user_id: int, req: ResetPasswordRequest, request: Reque
         conn.close()
         raise
     # a reset also clears any lockout
-    conn.execute("UPDATE users SET password=?, failed_logins=0, locked_until=NULL WHERE id=?",
+    # bumping token_version signs out every session of that user
+    conn.execute("UPDATE users SET password=?, failed_logins=0, locked_until=NULL, "
+                 "token_version=COALESCE(token_version, 0)+1 WHERE id=?",
                  (hash_password(req.new_password), target["id"]))
     audit(conn, "admin_password_reset", user=admin, request=request,
           target=("user", target["id"]), details={"username": target["username"]})

@@ -226,6 +226,24 @@ class ApiService {
     throw _error(response, 'Failed to load your account');
   }
 
+  // Changes your own password. The server signs out every other session and
+  // returns a new token for this one, which is saved here.
+  static Future<String> changePassword(
+      String currentPassword, String newPassword) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/auth/change-password'),
+      headers: await _authHeaders(json: true),
+      body: jsonEncode(
+          {'current_password': currentPassword, 'new_password': newPassword}),
+    );
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body);
+      await saveToken(data['access_token']);
+      return data['message'] ?? 'Password changed';
+    }
+    throw _error(response, 'Failed to change password');
+  }
+
   static Future<String> getRole() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getString('role') ?? 'analyst';
