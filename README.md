@@ -54,10 +54,24 @@ Copy-Item .\.env.example .\.env
 ```
 
 Open `backend\.env` and fill in:
-- `GEMINI_API_KEY`
-- `GCP_NLP_API_KEY`
-- `SECRET_KEY` (any long random string)
-- `ADMIN_PASSWORD` (optional, creates an `admin` account on first start)
+- `SECRET_KEY` (**required**, at least 32 characters). Generate one with:
+  ```powershell
+  python -c "import secrets; print(secrets.token_urlsafe(48))"
+  ```
+- `UPLOAD_ENCRYPTION_KEY` (**required**, encrypts uploaded files). Generate one with:
+  ```powershell
+  python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+  ```
+  **Keep a safe copy of this key.** Without the exact key, encrypted uploads
+  can't be read. On the first start with it, existing plain files in
+  `uploads/` are encrypted (each one is checked before the plain file is removed).
+- `ADMIN_USERNAME` / `ADMIN_PASSWORD`: creates the first admin account on start-up
+  (only if no user with that name exists)
+- `GEMINI_API_KEY`, `GCP_NLP_API_KEY`
+
+The server refuses to start, with a message saying what to fix, if
+`SECRET_KEY` is missing, an old default or too short, or if
+`UPLOAD_ENCRYPTION_KEY` is missing or invalid.
 
 `.env` is git-ignored, so never commit it.
 
@@ -73,7 +87,7 @@ The API will be live at:
 - http://127.0.0.1:8000
 - http://127.0.0.1:8000/docs
 
-**Login:** there is no default account. Either set `ADMIN_PASSWORD` in `.env` before the first start, or register a user via `POST /auth/register` (see `/docs`).
+**Login:** there is no default account. Set `ADMIN_USERNAME`/`ADMIN_PASSWORD` in `.env` to create an admin, or register an analyst in the app (registration always creates analysts).
 
 ---
 
@@ -147,15 +161,64 @@ If `flutter` is not recognized, make sure the Flutter SDK is installed and the `
 
 ---
 
+## Security features
+
+| Feature | Misuse case covered |
+|---------|---------------------|
+| Strong `SECRET_KEY` required at start-up | Forged login tokens |
+| Roles (`analyst`, `admin`), admin-only Manage Users, role checked from the DB on every request | Privilege escalation |
+| Rate limits + account lockout with one generic error message | Brute-force login, username enumeration |
+| Append-only, hash-chained audit log with integrity check | Tampering with or deleting log trails |
+| Prompt-injection detection, neutralising and `<artifact>` delimiters | Prompt injection through artifacts |
+| Uploaded files encrypted at rest (Fernet) | Exfiltrating artifacts from disk |
+| CORS limited to the app's own origins | Other websites calling the API from a user's browser |
+| Upload type/size/binary checks, random stored names (Phase 1) | Uploading a malicious file |
+
+**Roles.** Registration always creates an `analyst`; the role can't be chosen
+by the client. Admins manage users in **Admin → Manage Users**: create users,
+change roles, enable/disable, unlock and reset passwords. Admins can't demote
+or disable themselves, and the last active admin can't be demoted or
+disabled. Role changes and disabling take effect on the very next request,
+even for existing tokens. Analysts approve and export their own rules.
+
+**Rate limits and lockout.** By default: login 5/minute and register
+3/minute per IP address, uploads 10/minute per user (HTTP 429 when
+exceeded). After 5 failed logins in a row, the account is locked for 15
+minutes. Every failed login, including for unknown usernames and locked
+accounts, gets the same message: "Invalid credentials or account locked".
+An admin can unlock an account early.
+
+**Audit log.** Logins (success, failure, lockout), registration, uploads
+(including rejected uploads and which model wrote the rule), suspected
+prompt injection, rule edits, restores, approvals and exports, every admin
+action and every rate-limit hit are recorded with time, user, target and IP.
+Passwords, tokens and keys are never logged. Each row stores the SHA-256 of
+the previous row's hash plus its own fields, so changing or deleting a row
+breaks the chain; database triggers also refuse any UPDATE or DELETE on the
+table. **Admin → Audit Logs → Verify integrity** checks the whole chain and
+names the first broken row. Approvals stay in the audit log even when a
+later edit sends the rule back to draft.
+
+**Prompt injection.** Text such as "ignore previous instructions", "you are
+now", "system prompt" or a fake `</artifact>` tag is detected in the file
+and its name, replaced with `[removed: possible prompt injection]` before
+anything is sent to Gemini or Ollama, and the artifact is flagged (red chip
+on the Rule Review screen, entry in the audit log). Artifact content is
+always sent inside `<artifact>…</artifact>`, with a system instruction that
+it is untrusted data. Every generated rule must still compile.
+
+---
+
 ## API endpoints
 
 All endpoints except register/login need `Authorization: Bearer <token>`.
+`/admin/...` endpoints return 403 for analysts.
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| POST | `/auth/register` | Create an account |
-| POST | `/auth/login` | Log in, returns a JWT access token |
-| GET | `/auth/me` | Current user from the token |
+| POST | `/auth/register` | Create an analyst account (rate-limited) |
+| POST | `/auth/login` | Log in, returns a JWT access token (rate-limited, lockout) |
+| GET | `/auth/me` | Current user, with role and status from the database |
 | POST | `/artifacts/upload` | Upload a text artifact; extracts indicators, generates and validates a rule (version 1) |
 | GET | `/artifacts` | List my artifacts with rule status; filters `q`, `status`, `generated_by`, `date_from`, `date_to` |
 | GET | `/artifacts/{artifact_id}/rule` | The artifact's rule, indicators and checklist items |
@@ -166,6 +229,12 @@ All endpoints except register/login need `Authorization: Bearer <token>`.
 | POST | `/rules/{rule_id}/approve` | Approve with the completed checklist |
 | GET | `/rules/{rule_id}/export` | Download an approved rule as `.yar` |
 | GET | `/dashboard/stats` | Counts of artifacts, rules, approved/draft rules, indicators |
+| GET | `/admin/users` | Admin: list users (role, active, last login, lockout) |
+| POST | `/admin/users` | Admin: create a user with a role |
+| PATCH | `/admin/users/{user_id}` | Admin: change `role`, `is_active`, or `unlock` |
+| POST | `/admin/users/{user_id}/reset-password` | Admin: set a new password (also clears a lockout) |
+| GET | `/admin/audit-logs` | Admin: audit entries, newest first; filters `user`, `action`, `date_from`, `date_to`, paging `limit`/`offset` |
+| GET | `/admin/audit-logs/verify` | Admin: check the hash chain, report the first broken row |
 
 Interactive docs: http://127.0.0.1:8000/docs
 
@@ -175,6 +244,12 @@ Interactive docs: http://127.0.0.1:8000/docs
 
 | Setting | Default | Purpose |
 |---------|---------|---------|
+| `SECRET_KEY` | **required** | Signs login tokens; at least 32 characters |
+| `UPLOAD_ENCRYPTION_KEY` | **required** | Fernet key that encrypts uploaded files; keep a safe copy |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / empty | Creates the first admin on start-up if that username doesn't exist |
+| `FRONTEND_ORIGINS` | empty | Extra allowed browser origins (localhost/127.0.0.1 on any port always allowed) |
+| `LOGIN_RATE_LIMIT` / `REGISTER_RATE_LIMIT` / `UPLOAD_RATE_LIMIT` | `5/minute` / `3/minute` / `10/minute` | Per IP (login, register) and per user (upload) |
+| `LOGIN_MAX_FAILURES` / `LOCKOUT_MINUTES` | `5` / `15` | Failed logins in a row before lockout, and its length |
 | `GEMINI_API_KEY` | – | Gemini key; without it Gemini is skipped |
 | `GEMINI_MODEL` | `gemini-3.6-flash` | Main Gemini model |
 | `GEMINI_FALLBACK_MODEL` | empty | Optional second Gemini model |
@@ -193,14 +268,15 @@ tables in place and first saves a copy as `smartyara.db.<timestamp>.bak`.
 ## Running the tests
 
 From `backend/` (no API keys or network needed; the tests use a temporary
-database and never call Gemini or Ollama):
+database, their own test-only secrets, and never call Gemini or Ollama):
 
 ```powershell
 python test_indicators.py
 python test_phase1.py
+python test_phase2a.py
 ```
 
-Both also run under `pytest` if you install it. For the frontend:
+They also run under `pytest` if you install it (`python -m pytest`). For the frontend:
 
 ```powershell
 cd frontend
