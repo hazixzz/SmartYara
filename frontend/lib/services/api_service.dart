@@ -210,6 +210,113 @@ class ApiService {
     );
   }
 
+  // The current user as the server sees it (role and status come from the
+  // DB, so this is how the UI learns about a role change).
+  static Future<Map<String, dynamic>> getMe() async {
+    final response = await http.get(
+      Uri.parse('$baseUrl/auth/me'),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode == 200) {
+      final me = jsonDecode(response.body);
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('role', me['role'] ?? 'analyst');
+      return me;
+    }
+    throw _error(response, 'Failed to load your account');
+  }
+
+  static Future<String> getRole() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString('role') ?? 'analyst';
+  }
+
+  // ── Admin (the server returns 403 for analysts) ──────────────────────────
+  static Future<List<dynamic>> adminListUsers() async {
+    final response = await http.get(
+      Uri.parse('$baseUrl/admin/users'),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode == 200) return jsonDecode(response.body);
+    throw _error(response, 'Failed to load users');
+  }
+
+  static Future<Map<String, dynamic>> adminCreateUser(
+      String username, String password, String role) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/admin/users'),
+      headers: await _authHeaders(json: true),
+      body: jsonEncode(
+          {'username': username, 'password': password, 'role': role}),
+    );
+    if (response.statusCode == 200) return jsonDecode(response.body);
+    throw _error(response, 'Failed to create user');
+  }
+
+  // Any of role, isActive, unlock may be given.
+  static Future<Map<String, dynamic>> adminUpdateUser(int userId,
+      {String? role, bool? isActive, bool? unlock}) async {
+    final response = await http.patch(
+      Uri.parse('$baseUrl/admin/users/$userId'),
+      headers: await _authHeaders(json: true),
+      body: jsonEncode({
+        if (role != null) 'role': role,
+        if (isActive != null) 'is_active': isActive,
+        if (unlock != null) 'unlock': unlock,
+      }),
+    );
+    if (response.statusCode == 200) return jsonDecode(response.body);
+    throw _error(response, 'Failed to update user');
+  }
+
+  static Future<String> adminResetPassword(
+      int userId, String newPassword) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/admin/users/$userId/reset-password'),
+      headers: await _authHeaders(json: true),
+      body: jsonEncode({'new_password': newPassword}),
+    );
+    if (response.statusCode == 200) {
+      return jsonDecode(response.body)['message'] ?? 'Password reset';
+    }
+    throw _error(response, 'Failed to reset password');
+  }
+
+  // Filters are optional: user (exact username), action, dateFrom/dateTo
+  // (YYYY-MM-DD). Returns {total, limit, offset, items, actions}.
+  static Future<Map<String, dynamic>> adminGetAuditLogs({
+    String? user,
+    String? action,
+    String? dateFrom,
+    String? dateTo,
+    int limit = 50,
+    int offset = 0,
+  }) async {
+    final params = {
+      if (user != null && user.isNotEmpty) 'user': user,
+      if (action != null) 'action': action,
+      if (dateFrom != null) 'date_from': dateFrom,
+      if (dateTo != null) 'date_to': dateTo,
+      'limit': '$limit',
+      'offset': '$offset',
+    };
+    final response = await http.get(
+      Uri.parse('$baseUrl/admin/audit-logs').replace(queryParameters: params),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode == 200) return jsonDecode(response.body);
+    throw _error(response, 'Failed to load audit log');
+  }
+
+  static Future<Map<String, dynamic>> adminVerifyAuditLogs() async {
+    final response = await http.get(
+      Uri.parse('$baseUrl/admin/audit-logs/verify'),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode == 200) return jsonDecode(response.body);
+    throw _error(response, 'Failed to verify audit log');
+  }
+
   static Future<Map<String, dynamic>> getDashboardStats() async {
     final response = await http.get(
       Uri.parse('$baseUrl/dashboard/stats'),

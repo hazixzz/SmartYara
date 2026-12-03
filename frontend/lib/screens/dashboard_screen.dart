@@ -5,6 +5,8 @@ import '../screens/login_screen.dart';
 import '../screens/upload_screen.dart';
 import '../screens/rule_review_screen.dart';
 import '../screens/history_screen.dart';
+import '../screens/users_screen.dart';
+import '../screens/audit_log_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -17,6 +19,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   List<dynamic> _artifacts = [];
   bool _loading = true;
   String _username = '';
+  bool _isAdmin = false;   // only hides menu items; the server enforces roles
 
   @override
   void initState() {
@@ -29,16 +32,34 @@ class _DashboardScreenState extends State<DashboardScreen> {
     try {
       final prefs = await SharedPreferences.getInstance();
       _username = prefs.getString('username') ?? 'Analyst';
+      // the role may have changed since login, so ask the server
+      final me = await ApiService.getMe();
       final stats = await ApiService.getDashboardStats();
       final artifacts = await ApiService.getArtifacts();
+      if (!mounted) return;
       setState(() {
+        _isAdmin = me['role'] == 'admin';
         _stats = stats;
         _artifacts = artifacts;
         _loading = false;
       });
-    } catch (e) {
+    } on ApiException catch (e) {
+      if (!mounted) return;
       setState(() => _loading = false);
+      // disabled account or expired token: back to the login screen
+      if (e.statusCode == 401) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(e.message)));
+        _logout();
+      }
+    } catch (e) {
+      if (mounted) setState(() => _loading = false);
     }
+  }
+
+  void _openAdmin(Widget screen) async {
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => screen));
+    _load();
   }
 
   Future<void> _logout() async {
@@ -86,6 +107,38 @@ class _DashboardScreenState extends State<DashboardScreen> {
             label: const Text('History',
                 style: TextStyle(color: Color(0xFF00D4FF))),
           ),
+          if (_isAdmin)
+            PopupMenuButton<String>(
+              tooltip: 'Admin',
+              color: const Color(0xFF112240),
+              onSelected: (choice) => _openAdmin(choice == 'users'
+                  ? const UsersScreen()
+                  : const AuditLogScreen()),
+              itemBuilder: (_) => const [
+                PopupMenuItem(
+                  value: 'users',
+                  child: ListTile(
+                      leading: Icon(Icons.manage_accounts),
+                      title: Text('Manage Users')),
+                ),
+                PopupMenuItem(
+                  value: 'audit',
+                  child: ListTile(
+                      leading: Icon(Icons.fact_check),
+                      title: Text('Audit Logs')),
+                ),
+              ],
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 12),
+                child: Row(children: [
+                  Icon(Icons.admin_panel_settings,
+                      color: Colors.amberAccent, size: 18),
+                  SizedBox(width: 6),
+                  Text('Admin', style: TextStyle(color: Colors.amberAccent)),
+                  Icon(Icons.arrow_drop_down, color: Colors.amberAccent),
+                ]),
+              ),
+            ),
           const SizedBox(width: 8),
           Padding(
             padding: const EdgeInsets.only(right: 8),

@@ -38,6 +38,7 @@ class RuleReviewScreen extends StatefulWidget {
 
 class _RuleReviewScreenState extends State<RuleReviewScreen> {
   Map<String, dynamic>? _rule;
+  Map<String, dynamic> _artifact = {};
   List<Map<String, dynamic>> _indicators = [];
   List<String> _checklistItems = _defaultChecklist;
   Map<String, bool> _checklist = {};
@@ -79,6 +80,7 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
       final d = await ApiService.getArtifactRule(widget.artifactId);
       if (!mounted) return;
       setState(() {
+        _artifact = Map<String, dynamic>.from(d['artifact'] ?? {});
         _indicators = List<Map<String, dynamic>>.from(d['indicators'] ?? []);
         _checklistItems = List<String>.from(
             d['checklist_items'] ?? _defaultChecklist);
@@ -305,6 +307,15 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
         _isValid
             ? _pill('Rule Valid', _green, Icons.verified)
             : _pill('Validation Failed', Colors.red, Icons.error_outline),
+        if (_artifact['injection_suspected'] == true)
+          Tooltip(
+            message: 'This artifact contains text that tries to give the AI '
+                'instructions. It was removed before the text was sent to the '
+                'model, but review the rule carefully.\n\nMatched: '
+                '${List<String>.from(_artifact['injection_matches'] ?? []).join(' | ')}',
+            child: _pill('Possible prompt injection', Colors.redAccent,
+                Icons.report_gmailerrorred),
+          ),
         Text('${_indicators.length} indicators extracted',
             style: const TextStyle(color: Colors.white54, fontSize: 13)),
       ],
