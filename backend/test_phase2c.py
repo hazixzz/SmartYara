@@ -325,15 +325,19 @@ def test_strong_plus_n_and_low_confidence():
     out = tiered(["Restore-My-Files.txt", "LockBit_Ransomware.hta",
                   "vssadmin delete shadows /all /quiet", "CreateRemoteThread", "CryptEncrypt"],
                  n=4)
-    assert out["confidence"] == "high"
+    # Phase 3A: confidence is calibrated by code and never "high" before a SIEM-lab test
+    assert out["confidence"] == "medium"
     assert "1 of ($s_strong_*) and 3 of them" in out["rule_text"]   # 4 capped to ceil(0.6*5)
     low = tiered(["vssadmin delete shadows /all /quiet", "wmic shadowcopy delete",
                   "CreateRemoteThread", "CryptEncrypt"],
                  artifact="vssadmin wmic CreateRemoteThread CryptEncrypt "
                           "vssadmin delete shadows /all /quiet wmic shadowcopy delete")
     assert low["confidence"] == "low" and low["fp_risk"] == "high"
-    assert "Low confidence" in low["rationale"]
-    assert "3 of them" in low["rule_text"]                  # never "2 of them" on weak only
+    assert "Low: static validation failed (only weak strings)" in low["rationale"]
+    # Phase 3A weak cap: at most strong+medium + 2 = 2 weak strings, and the
+    # weak-only rule then needs all of them (never "2 of 4" on weak only)
+    assert low["rule_text"].count("$s_weak_") == 2
+    assert "(all of them)" in low["rule_text"]
 
 def test_fp_risk_in_meta_and_result():
     out = tiered(["Restore-My-Files.txt", "LockBit_Ransomware.hta", ONION])
@@ -532,7 +536,8 @@ def test_analyze_rule_on_any_text():
             'condition: uint16(0) == 0x5A4D and all of them }')
     intel = run(analyze_rule(rule, artifact_text="", ti_mode="off",
                              corpus=BenignCorpus(BENIGN_DIR), attack_index=FAKE_INDEX))
-    assert intel["target_type"] == "windows_pe" and intel["confidence"] == "high"
+    # Phase 3A: never "high" without a SIEM-lab test
+    assert intel["target_type"] == "windows_pe" and intel["confidence"] == "medium"
     assert intel["benign_scan"]["files_scanned"] >= 20 and intel["benign_scan"]["hits"] == []
 
 def test_sample_scan_interface():

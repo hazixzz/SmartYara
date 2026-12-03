@@ -299,8 +299,10 @@ async def _virustotal(client, value, kind, cfg):
 PROVIDERS = {"threatfox": _threatfox, "urlhaus": _urlhaus, "malwarebazaar": _malwarebazaar,
              "otx": _otx, "virustotal": _virustotal}
 
+MAX_CONCURRENT = 8   # requests in flight at once, over all providers
+
 async def _ask(provider: str, value: str, kind: str, cfg: TIConfig, use_cache: bool,
-               cache_only: bool = False) -> dict:
+               cache_only: bool = False, limit: Optional[asyncio.Semaphore] = None) -> dict:
     if use_cache:
         cached = _cache_get(cfg, value, provider)
         if cached:
@@ -308,8 +310,9 @@ async def _ask(provider: str, value: str, kind: str, cfg: TIConfig, use_cache: b
     if cache_only:
         return _result("skipped", detail="not in the threat-intel cache yet (use refresh)")
     try:
-        async with httpx.AsyncClient(timeout=cfg.timeout) as client:
-            result = await PROVIDERS[provider](client, value, kind, cfg)
+        async with (limit or asyncio.Semaphore(1)):
+            async with httpx.AsyncClient(timeout=cfg.timeout) as client:
+                result = await PROVIDERS[provider](client, value, kind, cfg)
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
         result = _result("error", detail=f"{provider} failed: {type(e).__name__}")
     _cache_put(cfg, value, kind, provider, result)
@@ -367,6 +370,7 @@ async def lookup_strings(values: list[str], cfg: TIConfig, *, target_family: Opt
     answers from the cache and never calls a provider."""
     kinds = kinds or {}
     out, jobs = {}, {}
+    limit = asyncio.Semaphore(MAX_CONCURRENT)
     for value in dict.fromkeys(values):
         kind = kinds.get(value) or classify_string(value)
         if kind not in TI_KINDS:
@@ -378,7 +382,7 @@ async def lookup_strings(values: list[str], cfg: TIConfig, *, target_family: Opt
             continue
         for p in cfg.providers():
             jobs[(value, p)] = asyncio.ensure_future(
-                _ask(p, value, kind, cfg, use_cache, cache_only))
+                _ask(p, value, kind, cfg, use_cache, cache_only, limit))
         out[value] = None
     if jobs:
         done, pending = await asyncio.wait(jobs.values(), timeout=budget)

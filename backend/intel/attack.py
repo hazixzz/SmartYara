@@ -172,9 +172,39 @@ def family_profile(techniques: list[dict], index: Optional[dict],
 
 def mitre_mapping(strings: list[dict], *, family: Optional[str] = None,
                   index: Optional[dict] = None, index_path: str = INDEX_PATH) -> dict:
-    """The whole pipeline: map -> validate -> mark the family profile."""
+    """The whole pipeline: map -> validate -> mark the family profile.
+    These are the DETECTED techniques: their evidence is in the rule."""
     index = index if index is not None else load_index(index_path)
     techniques, notes = validate(map_techniques(strings), index)
     techniques, software = family_profile(techniques, index, family)
     return {"techniques": techniques, "family_software": software, "notes": notes,
             "attack_version": index.get("attack_version") if index else None}
+
+MAX_EVIDENCE_LINE = 100
+
+def observed_behaviours(artifact_text: str, indicators: Optional[list[dict]] = None, *,
+                        exclude_ids=(), family: Optional[str] = None,
+                        index: Optional[dict] = None, index_path: str = INDEX_PATH) -> dict:
+    """Techniques whose evidence is in the artifact (its lines and extracted
+    indicators) but NOT in the rule, e.g. API calls that were dropped because
+    clean software uses them too. Shown to the analyst and in the rationale,
+    never written into the rule's meta. Same mapping and STIX validation as
+    the detected techniques."""
+    from intel.classify import classify_string
+    pseudo = []
+    for n, line in enumerate((artifact_text or "").splitlines(), 1):
+        line = line.strip()
+        if line:
+            pseudo.append({"id": f"line {n}", "value": line[:MAX_EVIDENCE_LINE * 3],
+                           "kind": classify_string(line)})
+    for ind in indicators or []:
+        value = str(ind.get("value", ""))
+        pseudo.append({"id": "indicator", "value": value, "kind": classify_string(value)})
+    index = index if index is not None else load_index(index_path)
+    excluded = set(exclude_ids)
+    found = [t for t in map_techniques(pseudo) if t["id"] not in excluded]
+    for t in found:   # evidence lines can be long: keep them readable
+        t["evidence"] = [dict(e, value=e["value"][:MAX_EVIDENCE_LINE]) for e in t["evidence"][:5]]
+    techniques, notes = validate(found, index)
+    techniques, _ = family_profile(techniques, index, family)
+    return {"techniques": techniques, "notes": notes}

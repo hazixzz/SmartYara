@@ -49,8 +49,12 @@
     "StartService":              ["T1543.003", "Create or Modify System Process: Windows Service"],
     "MiniDumpWriteDump":         ["T1003.001", "OS Credential Dumping: LSASS Memory"],
     "GetClipboardData":          ["T1115", "Clipboard Data"],
-    "BitBlt":                    ["T1113", "Screen Capture"]
-  },
+    "BitBlt":                    ["T1113", "Screen Capture"],
+    "CryptUnprotectData":        ["T1555.003", "Credentials from Password Stores: Credentials from Web Browsers"],
+    "HttpOpenRequest":           ["T1071.001", "Application Layer Protocol: Web Protocols"],
+    "WinHttpConnect":            ["T1071.001", "Application Layer Protocol: Web Protocols"],
+    "NtSetInformationThread":    ["T1622", "Debugger Evasion"],
+    "GetLogicalDrives":          ["T1083", "File and Directory Discovery"]  },
   "strings": [
     {"pattern": "\\\\CurrentVersion\\\\Run",  "id": "T1547.001", "name": "Boot or Logon Autostart Execution: Registry Run Keys"},
     {"pattern": "vssadmin(\\.exe)?\\s+delete\\s+shadows", "id": "T1490", "name": "Inhibit System Recovery"},
@@ -62,6 +66,14 @@
     {"pattern": "\\\\Control Panel\\\\Desktop\\\\Wallpaper", "id": "T1491.001", "name": "Defacement: Internal Defacement"},
     {"pattern": "\\bschtasks(\\.exe)?\\b", "id": "T1053.005", "name": "Scheduled Task/Job: Scheduled Task"},
     {"pattern": "\\bpowershell(\\.exe)?\\b", "id": "T1059.001", "name": "Command and Scripting Interpreter: PowerShell"},
-    {"pattern": "\\bcmd(\\.exe)?\\s+/c\\b", "id": "T1059.003", "name": "Command and Scripting Interpreter: Windows Command Shell"}
+    {"pattern": "\\bcmd(\\.exe)?\\s+/c\\b", "id": "T1059.003", "name": "Command and Scripting Interpreter: Windows Command Shell"},
+    {"pattern": "User Data\\\\(Default|Profile \\d+)\\\\(Login Data|Web Data)|\\\\Local State\\b|\\blogins\\.json\\b|\\bkey[34]\\.db\\b", "id": "T1555.003", "name": "Credentials from Password Stores: Credentials from Web Browsers"},
+    {"pattern": "User Data\\\\(Default|Profile \\d+)\\\\(Network\\\\)?Cookies\\b|\\bcookies\\.sqlite\\b", "id": "T1539", "name": "Steal Web Session Cookie"},
+    {"pattern": "api\\.telegram\\.org/bot|discord(app)?\\.com/api/webhooks", "id": "T1567", "name": "Exfiltration Over Web Service"},
+    {"pattern": "\\b(gate|panel|beacon)\\.php\\b", "id": "T1071.001", "name": "Application Layer Protocol: Web Protocols"},
+    {"pattern": "\\bMAIL FROM:|\\bAUTH LOGIN\\b", "id": "T1071.003", "name": "Application Layer Protocol: Mail Protocols"},
+    {"pattern": "\\bwhoami\\b", "id": "T1033", "name": "System Owner/User Discovery"},
+    {"pattern": "\\bcmd(\\.exe)?\\s+/c\\b.*\\bdel\\b|\\bself-delete\\b", "id": "T1070.004", "name": "Indicator Removal: File Deletion"},
+    {"pattern": "\\\\Control Panel\\\\International\\\\Geo\\b", "id": "T1614.001", "name": "System Location Discovery: System Language Discovery"}
   ]
 }

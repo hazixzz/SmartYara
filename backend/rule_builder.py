@@ -15,7 +15,9 @@ import itertools, json, math, os, re
 from datetime import datetime
 from typing import Optional
 
-from intel.classify import classify_string, tier_for
+from intel.classify import (NOCASE_KINDS, brittle_reason, classify_string, context_kind,
+                            is_note_string, shorten_user_path, tier_for)
+from intel.confidence import calibrate
 from intel.filetype import detect_target_type, guard_for
 
 ALLOWED_MODIFIERS = ("ascii", "wide", "nocase", "fullword")
@@ -109,11 +111,17 @@ class BuildError(ValueError):
 def _haystack(indicators: list[dict], artifact_text: str) -> str:
     return "\n".join([artifact_text or ""] + [str(i.get("value", "")) for i in indicators])
 
-def _ground_text(value: str, hay_lower: str) -> Optional[str]:
+def _ground_text(value: str, hay_lower: str, hay: Optional[str] = None) -> Optional[str]:
     """The form of `value` found in the artifact, or None. Models sometimes
-    double the backslashes in paths, so that variant is tried too."""
+    double the backslashes in paths, so that variant is tried too. With the
+    original text (`hay`), the artifact's own spelling (case) is returned."""
     for candidate in (value, value.replace("\\\\", "\\")):
         if candidate and candidate.lower() in hay_lower:
+            if candidate in (hay or ""):
+                return candidate
+            if hay is not None and len(hay) == len(hay_lower):
+                i = hay_lower.find(candidate.lower())
+                return hay[i:i + len(candidate)]
             return candidate
     return None
 
@@ -544,7 +552,8 @@ def build_rule(spec: dict, indicators: list[dict], artifact_text: str, *,
                attack_techniques: Optional[list[str]] = None,
                generated_by: str = "", policy: str = "basic",
                assess=None, map_mitre=None, exclude_values=(), require_more: bool = False,
-               benign_drop_ratio: float = 0.05, target_family: Optional[str] = None) -> dict:
+               benign_drop_ratio: float = 0.05, target_family: Optional[str] = None,
+               tier_options: Optional[dict] = None) -> dict:
     """Turns the model's JSON into YARA text. Returns {"rule_text", "rule_name",
     "rationale", "notes", "n_strings", "n_dropped", "grounded_ratio",
     "condition_type", "n_required", "relaxed"}; raises BuildError if no
@@ -592,13 +601,13 @@ def build_rule(spec: dict, indicators: list[dict], artifact_text: str, *,
             literal = f"/{pattern}/"
             raw_value = pattern
         else:
-            grounded = _ground_text(value, hay_lower)
+            grounded = _ground_text(value, hay_lower, hay if policy == "tiered" else None)
             if grounded is None:
                 dropped.append(value[:40])
                 continue
             kind, literal = "text", f'"{escape_yara_text(grounded)}"'
             raw_value = grounded
-            if grounded != value:
+            if "\\\\" in value and "\\\\" not in grounded:
                 notes.append(f"un-doubled backslashes in {value[:40]!r}")
             # the match is case-insensitive unless the exact case appears
             if grounded not in hay and "nocase" not in mods:
@@ -625,7 +634,7 @@ def build_rule(spec: dict, indicators: list[dict], artifact_text: str, *,
                             date=date, generated_by=generated_by, assess=assess,
                             map_mitre=map_mitre, exclude_values=exclude_values,
                             require_more=require_more, benign_drop_ratio=benign_drop_ratio,
-                            target_family=target_family)
+                            target_family=target_family, ungrounded=dropped, **(tier_options or {}))
     if not kept:
         raise BuildError("none of the strings appear in the artifact "
                          "(copy string values exactly from the indicators or excerpt)")
@@ -756,11 +765,13 @@ def fires_with_only(condition: str, string_ids: list[str], allowed: list[str]) -
 def tier_condition(strong: list[str], medium: list[str], weak: list[str], *,
                    n_hint: int = 2, require_more: bool = False) -> tuple[str, str, int]:
     """(condition, confidence, N) built from string tiers:
-    - at least 1 strong (2 when tightened), or 2 medium if there's no strong,
-      AND at least N strings in total;
+    - at least 1 strong OR 2 medium (so no single IOC is required on its
+      own: a variant with one changed IOC still matches), AND at least N
+      strings in total; tightened rules need 2 strong when they have them;
     - weak strings only ever add to a match, never satisfy it alone;
     - only weak strings: low confidence, and N >= 3.
-    N >= 2, capped by the ratio rule for 5+ strings."""
+    N >= 2, capped by the ratio rule for 5+ strings. The confidence here is
+    the tier level only; intel.confidence.calibrate() decides the rule's."""
     total = len(strong) + len(medium) + len(weak)
     cap = max_required_strings(total) or total
     n = max(2, n_hint or 2)
@@ -775,6 +786,8 @@ def tier_condition(strong: list[str], medium: list[str], weak: list[str], *,
         if n >= total:
             return "all of them", "high", total
         clause = "$s_strong_1" if len(strong) == 1 else f"{k} of ($s_strong_*)"
+        if k == 1 and len(medium) >= 2:
+            clause = f"({clause} or 2 of ($s_med_*))"
         n = max(n, k)
         if len(strong) == total:
             return n_of_condition(n, total), "high", n
@@ -807,49 +820,224 @@ def fp_risk_for(strings: list[dict], confidence: str, guard: str, condition: str
 def _meta_lines(meta: list[tuple[str, str]]) -> list[str]:
     return [f'        {k} = "{escape_yara_text(str(v)[:500])}"' for k, v in meta if v]
 
+# ── Phase 3A limits (see README "Rule strength") ─────────────────────────────
+RULE_MAX_WEAK = int(os.getenv("RULE_MAX_WEAK", "4"))
+RULE_MAX_STRINGS = int(os.getenv("RULE_MAX_STRINGS", str(MAX_STRINGS)))
+RULE_MIN_STRONG_MEDIUM = int(os.getenv("RULE_MIN_STRONG_MEDIUM", "4"))
+STRING_MAX_LEN = int(os.getenv("STRING_MAX_LEN", "80"))
+WEAK_OVER_STRONG_MEDIUM = 2   # weak strings never exceed strong+medium by more
+# file names that look like ransom notes: the note gets its own rule
+_NOTE_FILE = re.compile(r"(readme|restore|recover|decrypt|how[_-]?to|ransom|instruction|"
+                        r"help[_-]?(?:me|decrypt)|!!!)|\.hta$", re.I)
+NOTE_GUARD_TYPE = "ransom_note"
+TIER_ORDER = {"strong": 0, "medium": 1, "weak": 2}
+
+def encoding_hint(value: str, artifact_text: str) -> Optional[str]:
+    """"wide" or "ascii" if the artifact states the string's encoding on the
+    line where it appears (e.g. "(UTF-16)"); None if it doesn't say."""
+    for line in (artifact_text or "").splitlines():
+        if value and value.lower() in line.lower():
+            if re.search(r"utf-?16|unicode|\bwide\b", line, re.I):
+                return "wide"
+            if re.search(r"\bascii\b|utf-?8", line, re.I):
+                return "ascii"
+    return None
+
+def string_modifiers(s: dict, target_type: str, artifact_text: str) -> list[str]:
+    """Modifiers for a text string, set by code:
+    - Windows PE and ransom notes: "ascii wide" (Windows programs often keep
+      text as UTF-16), unless the artifact names one encoding for it;
+    - nocase only where case doesn't matter (domains, URLs, file names and
+      paths, registry keys, file extensions: DNS and Windows ignore case);
+    - fullword only for API names."""
+    if s.get("string_type", "text") != "text":
+        return list(s.get("modifiers") or [])
+    mods = []
+    if target_type in ("windows_pe", NOTE_GUARD_TYPE):
+        hint = encoding_hint(s["value"], artifact_text)
+        mods += [hint] if hint else ["ascii", "wide"]
+    if s["kind"] in NOCASE_KINDS:
+        mods.append("nocase")
+    if s["kind"] == "api_name":
+        mods.append("fullword")
+    return mods
+
+def versioned_family(name: Optional[str], artifact_text: str) -> Optional[str]:
+    """The family label as the report gives it, with its version:
+    "LockBit" -> "LockBit 2.0" when the artifact says "LockBit 2.0"."""
+    if not name or re.search(r"\d", name):
+        return name
+    m = re.search(rf"\b{re.escape(name)}[ _-]?(?:v(?:ersion)?\s*)?\d+(?:\.\d+)*\b",
+                  artifact_text or "", re.I)
+    return m.group(0) if m else name
+
+def _candidate_literal(value: str) -> str:
+    return f'"{escape_yara_text(value)}"'
+
 def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_text: str, *,
                  notes: list[str], n_dropped: int, total: int, fallback_name: str, date: str,
                  generated_by: str, assess=None, map_mitre=None, exclude_values=(),
                  require_more: bool = False, benign_drop_ratio: float = 0.05,
-                 target_family: Optional[str] = None) -> dict:
-    """See build_rule(policy="tiered"). `assess(strings)` returns per string
-    {"kind", "ti" (verdict dict or None), "benign_hits", "files"};
-    `map_mitre(strings, family)` returns intel.attack.mitre_mapping() output."""
-    infos = (assess or default_assess)(
-        [{"value": s["value"], "string_type": s["kind"]} for s in kept])
-    excluded = {str(v).lower() for v in exclude_values}
-    strings = []
-    for s, info in zip(kept, infos):
-        if s["value"].lower() in excluded:
-            notes.append(f"removed {s['value'][:40]!r}: it matched clean files")
-            continue
-        hits, files = info.get("benign_hits") or 0, info.get("files") or 0
-        if files and hits / files >= benign_drop_ratio:
-            notes.append(f"dropped {s['value'][:40]!r}: in {hits} of {files} clean files")
-            continue
-        verdict = (info.get("ti") or {}).get("verdict", "unknown")
-        tier, why = tier_for(s["value"], info["kind"], ti_verdict=verdict, benign_hits=hits)
-        strings.append({"literal": s["literal"], "modifiers": s["modifiers"],
-                        "value": s["value"], "string_type": s["kind"], "kind": info["kind"],
-                        "tier": tier, "tier_reason": why, "benign_hits": hits,
-                        "ti": info.get("ti")})
-    if len(strings) < 2:
-        raise BuildError("fewer than 2 usable strings remain after removing strings that "
-                         "are common in clean files - give more specific strings")
+                 target_family: Optional[str] = None, ungrounded=(),
+                 candidates: Optional[list[dict]] = None, map_observed=None,
+                 references: Optional[dict[str, list[str]]] = None,
+                 max_weak: Optional[int] = None, max_strings: Optional[int] = None,
+                 min_strong_medium: Optional[int] = None,
+                 string_max_len: Optional[int] = None) -> dict:
+    """See build_rule(policy="tiered").
 
-    family = target_family or str(spec.get("target_family") or "").strip() or None
-    detection = detect_target_type(strings, artifact_text)
-    blocks = [("main", strings, detection["type"])]
-    if detection["split"]:
-        note_only = [s for s in strings if s["kind"] in ("ransom_note_text", "email")]
-        shared_note = [s for s in strings if ".onion" in s["value"].lower()]
-        binary = [s for s in strings if s not in note_only]
-        note = note_only + [s for s in shared_note if s not in note_only]
-        if len(binary) >= 2 and len(note) >= 2:
-            blocks = [("main", binary, detection["type"]), ("note", note, "ransom_note")]
+    `assess(strings)` returns per string {"kind", "ti" (verdict dict or None),
+    "benign_hits", "files"}; `map_mitre(strings, family)` returns
+    intel.attack.mitre_mapping() output (detected techniques);
+    `map_observed(detected_ids, family)` returns intel.attack.observed_behaviours();
+    `candidates` is intel.candidates.extract_candidates() output, used to top
+    up weak rules and for the kept/dropped report; `references` maps a value to the
+    threat-intel links behind the verdicts (meta "reference")."""
+    max_weak = RULE_MAX_WEAK if max_weak is None else max_weak
+    max_strings = RULE_MAX_STRINGS if max_strings is None else max_strings
+    min_sm = RULE_MIN_STRONG_MEDIUM if min_strong_medium is None else min_strong_medium
+    max_len = STRING_MAX_LEN if string_max_len is None else string_max_len
+    report = []   # every candidate string: kept / dropped, and why
+
+    def record(value, kind, source, status, reason, tier=None):
+        report.append({"value": value, "kind": kind, "source": source, "status": status,
+                       "tier": tier, "reason": reason})
+
+    if not kept:
+        # the model made everything up: ask it to repair rather than quietly
+        # building a rule only from the artifact's candidates
+        raise BuildError("none of the strings appear in the artifact "
+                         "(copy string values exactly from the indicators or excerpt)")
+    for value in ungrounded:
+        record(value, classify_string(value), "model", "dropped",
+               "not found in the artifact (the model made it up or changed it)")
+
+    # 1. the pool: the model's grounded strings, then the artifact's candidates
+    pool, seen = [], set()
+    for s in kept:
+        value, literal = s["value"], s["literal"]
+        if s["kind"] == "text":
+            short = shorten_user_path(value)
+            if short:
+                notes.append(f"shortened {value[:40]!r} to the file name {short!r}")
+                value, literal = short, _candidate_literal(short)
+        if value.lower() in seen:
+            continue
+        seen.add(value.lower())
+        pool.append({"literal": literal, "modifiers": s["modifiers"], "value": value,
+                     "string_type": s["kind"], "source": "model"})
+    for c in candidates or []:
+        if c.get("unusable"):
+            record(c["value"], c["kind"], c["source"], "dropped", c.get("note") or "unusable")
+            continue
+        if c["value"].lower() in seen:
+            continue
+        seen.add(c["value"].lower())
+        pool.append({"literal": _candidate_literal(c["value"]), "modifiers": [],
+                     "value": c["value"], "string_type": "text", "source": c["source"]})
+
+    # 2. classify, drop what can't work, tier the rest
+    infos = (assess or default_assess)(
+        [{"value": s["value"], "string_type": s["string_type"]} for s in pool])
+    excluded = {str(v).lower() for v in exclude_values}
+    rated = []
+    for s, info in zip(pool, infos):
+        kind = context_kind(s["value"], info["kind"], artifact_text) \
+            if s["string_type"] == "text" else info["kind"]
+        hits, files = info.get("benign_hits") or 0, info.get("files") or 0
+        verdict = (info.get("ti") or {}).get("verdict", "unknown")
+        drop = None
+        if s["value"].lower() in excluded:
+            drop = "it matched clean files in the benign scan (tightening)"
+        elif kind == "hash":
+            drop = ("a file hash can't appear inside the file it identifies "
+                    "(used only as threat-intel evidence for the family)")
+        elif s["string_type"] == "text" and brittle_reason(s["value"], kind, max_len):
+            drop = brittle_reason(s["value"], kind, max_len)
+        elif len(s["value"].encode()) < 4 and s["string_type"] == "text":
+            drop = "shorter than 4 bytes"
+        elif files and hits / files >= benign_drop_ratio:
+            drop = f"in {hits} of {files} clean files (>= {benign_drop_ratio:.0%})"
+        if drop:
+            record(s["value"], kind, s["source"], "dropped", drop)
+            if s["source"] == "model":
+                notes.append(f"dropped {s['value'][:40]!r}: {drop}")
+            continue
+        tier, why = tier_for(s["value"], kind, ti_verdict=verdict, benign_hits=hits)
+        rated.append(dict(s, kind=kind, tier=tier, tier_reason=why, benign_hits=hits,
+                          ti=info.get("ti")))
+
+    # 3. choose: the model's strings, topped up with strong/medium candidates
+    chosen = [s for s in rated if s["source"] == "model"]
+    spare = sorted([s for s in rated if s["source"] != "model" and s["tier"] != "weak"],
+                   key=lambda s: (TIER_ORDER[s["tier"]], s["benign_hits"], -len(s["value"])))
+    n_sm = sum(1 for s in chosen if s["tier"] != "weak")
+    for s in spare:
+        if n_sm >= min_sm:
+            break
+        chosen.append(dict(s, added=True))
+        n_sm += 1
+    # weak strings: the most specific few, never more than strong+medium + 2
+    weak = sorted([s for s in chosen if s["tier"] == "weak"],
+                  key=lambda s: (s["benign_hits"], -len(s["value"])))
+    weak_cap = min(max_weak, n_sm + WEAK_OVER_STRONG_MEDIUM)
+    cut = {id(s) for s in weak[weak_cap:]}
+    chosen = [s for s in chosen if id(s) not in cut]
+    chosen.sort(key=lambda s: TIER_ORDER[s["tier"]])
+    over = {id(s) for s in chosen[max_strings:]}
+    chosen = [s for s in chosen if id(s) not in over]
+    chosen_values = {s["value"].lower() for s in chosen}
+    for s in rated:
+        if s["value"].lower() in chosen_values:
+            continue
+        if id(s) in over:
+            reason = f"over the {max_strings}-string limit"
+        elif id(s) in cut:
+            reason = f"weak-string cap: at most {weak_cap} weak strings"
+        elif s["tier"] == "weak":
+            reason = "weak (only adds to a match), and not chosen by the model"
         else:
-            notes.append("binary and ransom-note evidence found, but too few strings for two "
-                         "rules; made one rule")
+            reason = "not needed: the rule already has enough strong/medium strings"
+        record(s["value"], s["kind"], s["source"], "not_used", reason, s["tier"])
+    if len(chosen) < 2:
+        raise BuildError("fewer than 2 usable strings remain after removing strings that "
+                         "are common in clean files, brittle or made up - give more "
+                         "specific strings")
+    for s in chosen:
+        record(s["value"], s["kind"], s["source"], "kept",
+               ("added from the artifact: " if s.get("added") else "") + s["tier_reason"],
+               s["tier"])
+    added = [s for s in chosen if s.get("added")]
+    if added:
+        notes.append(f"added {len(added)} strong/medium string(s) from the artifact so the rule "
+                     f"does not depend on one IOC: "
+                     + ", ".join(repr(s["value"][:30]) for s in added[:5]))
+
+    # 4. target type, and a companion ransom-note rule when there is note evidence
+    raw_family = target_family or str(spec.get("target_family") or "").strip() or None
+    family = versioned_family(raw_family, artifact_text)
+    detection = detect_target_type(chosen, artifact_text)
+    main_type = detection["type"]
+    note_signals = [s for s in rated if is_note_string(s["value"], s["kind"])
+                    or (s["kind"] in ("file_name", "file_path")
+                        and _NOTE_FILE.search(re.split(r"[\\/]", s["value"])[-1]))]
+    note_strings = [s for s in rated if is_note_string(s["value"], s["kind"])
+                    and s["tier"] != "weak"]
+    companion = {"generated": False, "reason": None}
+    blocks = [("main", chosen, main_type)]
+    if main_type in ("windows_pe", "linux_elf") and note_signals:
+        if len(note_strings) >= 2:
+            blocks.append(("note", note_strings[:max_strings], NOTE_GUARD_TYPE))
+            companion = {"generated": True,
+                         "reason": "ransom-note evidence: " + ", ".join(
+                             sorted({s['kind'] for s in note_signals}))}
+        else:
+            companion["reason"] = (f"note evidence found ({len(note_signals)} string(s)) but only "
+                                   f"{len(note_strings)} usable note-content string(s); a note "
+                                   f"rule needs 2")
+            notes.append(f"no companion ransom-note rule: {companion['reason']}")
+    elif main_type == NOTE_GUARD_TYPE:
+        companion["reason"] = "the artifact itself is a ransom note: one note rule"
     target_type = " + ".join(b[2] for b in blocks)
 
     base_name, name_notes = clean_rule_name(str(spec.get("rule_name", "")), artifact_text,
@@ -862,24 +1050,33 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
         n_hint = int((spec.get("condition") or {}).get("n") or 2)
     except (TypeError, ValueError, AttributeError):
         n_hint = 2
+    description = str(spec.get("description", "")).strip() or "Generated by SmartYARA"
+    if family and family.lower() not in description.lower():
+        description = f"{description.rstrip('.')} ({family})."
+    # threat-intel links for the rule's strings and the hashes used as family evidence
+    evidence_values = [s["value"] for s in chosen] + [
+        r["value"] for r in report if r["kind"] == "hash"]
+    references = list(dict.fromkeys(link for v in evidence_values
+                                    for link in (references or {}).get(v, []) if link))
 
     texts, block_info, all_strings, mitre_all = [], [], [], {}
     for label, strs, ttype in blocks:
         # ids are per block: the same string (e.g. an onion address) can be in both
-        ordered = sorted(strs, key=lambda s: ("strong", "medium", "weak").index(s["tier"]))
+        ordered = sorted(strs, key=lambda s: TIER_ORDER[s["tier"]])
         block_strings = []
         counters = {"strong": 0, "medium": 0, "weak": 0}
         for s in ordered:
             counters[s["tier"]] += 1
+            mods = string_modifiers(s, ttype, artifact_text)
             block_strings.append(dict(s, id=f"{TIER_PREFIX[s['tier']]}_{counters[s['tier']]}",
-                                      block=label))
+                                      block=label, modifiers=mods))
         by_tier = {t: [s["id"] for s in block_strings if s["tier"] == t] for t in TIER_PREFIX}
-        core, confidence, n = tier_condition(by_tier["strong"], by_tier["medium"],
+        core, tier_level, n = tier_condition(by_tier["strong"], by_tier["medium"],
                                              by_tier["weak"], n_hint=n_hint,
                                              require_more=require_more)
         guard = guard_for(ttype)
         condition = f"{guard} and ({core})" if guard else core
-        fp, fp_reason = fp_risk_for(block_strings, confidence, guard, condition)
+        fp, fp_reason = fp_risk_for(block_strings, tier_level, guard, condition)
         mitre = (map_mitre([{"id": s["id"], "value": s["value"], "kind": s["kind"]}
                             for s in block_strings], family)
                  if map_mitre else {"techniques": [], "notes": []})
@@ -888,6 +1085,17 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
             merged = mitre_all.setdefault(t["id"], dict(t, evidence=[]))
             merged["evidence"] += [dict(e, block=label) for e in t["evidence"]]
         notes += [n_ for n_ in mitre.get("notes", []) if n_ not in notes]
+        # code-set confidence: never "high" before a SIEM-lab test (Phase 3B)
+        n_sm_block = len(by_tier["strong"]) + len(by_tier["medium"])
+        static_ok = tier_level != "low" and not any(
+            (s.get("ti") or {}).get("verdict") == "verified_other_family" and family
+            for s in block_strings)
+        confidence, confidence_reason = calibrate(
+            n_strong_medium=n_sm_block, benign_hits=None, static_ok=static_ok,
+            ti_verified=sum(1 for s in block_strings
+                            if (s.get("ti") or {}).get("verdict") == "verified_family"),
+            static_problems=["only weak strings"] if tier_level == "low" else
+            ["a string is linked to another family"])
 
         name = base_name if label == "main" else f"{base_name}_RansomNote"[:MAX_RULE_NAME]
         if label == "main" and re.sub(r"[_0-9]", "", base_name).lower().startswith("smartyara") \
@@ -900,14 +1108,14 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
             tag = _identifier(str(t), "", 40)
             if tag and tag not in tags:
                 tags.append(tag)
-        meta = [("description", (str(spec.get("description", "")).strip()
-                                 or "Generated by SmartYARA")
-                 if label == "main" else f"Ransom note dropped by {family or 'the same malware'}"),
+        meta = [("description", description if label == "main"
+                 else f"Ransom note dropped by {family or 'the same malware'}"),
                 ("author", "SmartYARA"), ("date", date or datetime.now().strftime("%Y-%m-%d")),
                 ("generated_by", generated_by), ("threat_level", level),
                 ("malware_family", family or ""), ("target_type", ttype),
                 ("confidence", confidence), ("fp_risk", fp),
-                ("mitre_attack", ", ".join(technique_ids))]
+                ("mitre_attack", ", ".join(technique_ids)),
+                ("reference", " ".join(references[:5]))]
         lines = [f"rule {name}{' : ' + ' '.join(tags[:MAX_TAGS]) if tags else ''} {{",
                  "    meta:"] + _meta_lines(meta) + ["        version = 1", "    strings:"]
         for s in block_strings:
@@ -918,33 +1126,39 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
         check = analyze_condition(condition, [s["id"] for s in block_strings])
         block_info.append({"name": name, "label": label, "target_type": ttype,
                            "condition": condition, "core_condition": core,
-                           "confidence": confidence, "fp_risk": fp, "fp_risk_reason": fp_reason,
+                           "confidence": confidence, "confidence_reason": confidence_reason,
+                           "tier_level": tier_level,
+                           "fp_risk": fp, "fp_risk_reason": fp_reason,
                            "n_strings": len(block_strings), "n_required": check["n_required"],
                            "counts": {t: len(ids) for t, ids in by_tier.items()}})
         all_strings += block_strings
 
+    detected = sorted(mitre_all.values(), key=lambda t: t["id"])
+    observed = (map_observed([t["id"] for t in detected], family)
+                if map_observed else {"techniques": [], "notes": []})
     main_block = block_info[0]
     worst = max(block_info, key=lambda b: FP_ORDER[b["fp_risk"]])
-    confidence = main_block["confidence"]
     rationale = str(spec.get("rationale", "")).strip()[:2000]
-    extra = [f"Target file type: {detection['reason']}."]
-    if confidence == "low":
-        extra.append("Low confidence: no strong or medium strings, only API names, commands "
-                     "or generic text.")
+    extra = [f"Target file type: {detection['reason']}.", main_block["confidence_reason"]]
     if len(blocks) == 2:
-        extra.append("Two rules: one for the binary and one for its ransom note.")
+        extra.append("Two rules: one for the binary and a companion rule for its ransom note.")
+    if observed["techniques"]:
+        extra.append("Observed in the artifact but not detected by the rule's strings: "
+                     + ", ".join(f"{t['id']} {t['name']}" for t in observed["techniques"][:6])
+                     + ".")
     return {
         "rule_text": "\n\n".join(texts),
         "rule_name": main_block["name"],
         "rationale": " ".join([rationale] + extra).strip() or None,
         "relaxed": False,
         "notes": notes,
-        "n_strings": len(strings),
+        "n_strings": len(chosen),
         "n_dropped": n_dropped,
         "grounded_ratio": round(len(kept) / total, 3) if total else 0.0,
         "condition_type": "tiered",
         "n_required": main_block["n_required"],
-        "confidence": confidence,
+        "confidence": main_block["confidence"],
+        "confidence_reason": main_block["confidence_reason"],
         "fp_risk": worst["fp_risk"],
         "fp_risk_reason": worst["fp_risk_reason"],
         "target_type": target_type,
@@ -952,7 +1166,11 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
         "target_family": family,
         "strings": all_strings,
         "blocks": block_info,
-        "mitre": sorted(mitre_all.values(), key=lambda t: t["id"]),
+        "mitre": detected,
+        "observed": observed["techniques"],
+        "candidates": report,
+        "companion": companion,
+        "references": references,
     }
 
 # ── Metrics for any rule text (raw LLM output, template, built rules) ────────

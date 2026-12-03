@@ -15,8 +15,9 @@ from typing import Optional
 
 import rule_builder as rb
 from intel import attack
-from intel.classify import classify_string, tier_for
-from intel.filetype import detect_target_type, guard_in_condition
+from intel.classify import classify_string, context_kind, tier_for
+from intel.confidence import calibrate
+from intel.filetype import TARGET_TYPES, detect_target_type, guard_in_condition
 from intel.ti import TIConfig, family_key, lookup_strings, same_family
 from validation.benign_scan import BenignCorpus
 
@@ -77,7 +78,11 @@ def parse_rules(rule_text: str) -> list[dict]:
             strings.append({"id": s["name"].lstrip("$"), "value": value,
                             "type": {"byte": "hex", "regex": "regex"}.get(s.get("type"), "text")})
         condition = " ".join(r.get("condition_terms") or [])
-        out.append({"name": r["rule_name"], "condition": condition, "strings": strings})
+        meta = {}
+        for m in r.get("metadata") or []:
+            meta.update({k: str(v) for k, v in m.items()})
+        out.append({"name": r["rule_name"], "condition": condition, "strings": strings,
+                    "meta": meta})
     return out
 
 async def analyze_rule(rule_text: str, *, artifact_text: str = "",
@@ -87,12 +92,17 @@ async def analyze_rule(rule_text: str, *, artifact_text: str = "",
                        ti_budget: Optional[float] = None,
                        corpus: Optional[BenignCorpus] = None,
                        attack_index: Optional[dict] = None,
-                       benign_scan: bool = True) -> dict:
+                       benign_scan: bool = True,
+                       indicators: Optional[list[dict]] = None) -> dict:
     """ti_mode: "cache" (cached results only, no network), "network"
-    (cache, then providers), "refresh" (ignore the cache), "off"."""
+    (cache, then providers), "refresh" (ignore the cache), "off".
+    Confidence is calibrated by code (intel.confidence) and is never "high"
+    here: that needs a SIEM-lab test, which Environment 1 records later."""
     rules = parse_rules(rule_text)
     values = [s["value"] for r in rules for s in r["strings"] if s["type"] == "text"]
-    kinds = {v: classify_string(v) for v in values}
+    kinds = {v: context_kind(v, classify_string(v), artifact_text) for v in values}
+    scan = corpus.scan_rule(rule_text) if (benign_scan and corpus and corpus.available) else \
+        {"available": False, "files_scanned": 0, "hits": []}
 
     verdicts = {}
     if ti_config and ti_mode != "off":
@@ -117,31 +127,60 @@ async def analyze_rule(rule_text: str, *, artifact_text: str = "",
         ids = [s["id"] for s in block]
         guard_type = guard_in_condition(r["condition"])
         detected = detect_target_type(block, artifact_text)
-        ttype = guard_type if guard_type != "unknown" else (
-            "ransom_note" if detected["type"] == "ransom_note" else detected["type"])
+        stated = r["meta"].get("target_type")
+        # the magic-byte check decides; otherwise the rule's own meta (e.g. a
+        # companion ransom-note rule); otherwise a guess from the strings
+        if guard_type != "unknown":
+            ttype = guard_type
+        elif stated in TARGET_TYPES and stated not in ("windows_pe", "linux_elf", "unknown"):
+            ttype = stated
+        else:
+            ttype = detected["type"]
         counts = Counter(s["tier"] for s in block)
-        confidence = ("high" if counts["strong"] else "medium" if counts["medium"] else "low")
+        tier_level = ("high" if counts["strong"] else "medium" if counts["medium"] else "low")
         has_guard = guard_type != "unknown" or "filesize" in r["condition"]
-        fp, fp_reason = rb.fp_risk_for(block, confidence, "guard" if has_guard else "",
+        fp, fp_reason = rb.fp_risk_for(block, tier_level, "guard" if has_guard else "",
                                        r["condition"])
         weak_ids = [s["id"] for s in block if s["tier"] == "weak"]
-        if weak_ids and rb.fires_with_only(r["condition"], ids, weak_ids):
+        weak_fires = bool(weak_ids and rb.fires_with_only(r["condition"], ids, weak_ids))
+        if weak_fires:
             fp, fp_reason = "high", "the condition can match on weak strings alone"
         check = rb.analyze_condition(r["condition"], ids)
+        rule_hits = [h for h in scan.get("hits") or [] if r["name"] in h.get("rules", [])]
+        conflict = any((s.get("ti") or {}).get("verdict") == "verified_other_family"
+                       for s in block) and bool(target_family)
+        problems = (["only weak strings"] if tier_level == "low" else []) + \
+                   (["can match on weak strings alone"] if weak_fires else []) + \
+                   ([f"matches {len(rule_hits)} clean file(s)"] if rule_hits else []) + \
+                   (["a string is linked to another family"] if conflict else [])
+        confidence, confidence_reason = calibrate(
+            n_strong_medium=counts["strong"] + counts["medium"],
+            ti_verified=sum(1 for s in block
+                            if (s.get("ti") or {}).get("verdict") == "verified_family"),
+            benign_hits=len(rule_hits) if scan.get("available") else None,
+            static_ok=not problems, static_problems=problems)
         blocks.append({"name": r["name"], "target_type": ttype,
                        "target_type_reason": (f"{ttype}: from the condition's magic-byte check"
-                                              if guard_type != "unknown" else detected["reason"]),
+                                              if guard_type != "unknown" else
+                                              f"{ttype}: from the rule's meta" if ttype == stated
+                                              else detected["reason"]),
                        "condition": r["condition"], "confidence": confidence,
+                       "confidence_reason": confidence_reason, "tier_level": tier_level,
                        "fp_risk": fp, "fp_risk_reason": fp_reason,
                        "n_required": check["n_required"],
                        "counts": {t: counts.get(t, 0) for t in ("strong", "medium", "weak")}})
         strings += block
 
+    # detected: evidence is a string in the rule; observed: only in the artifact
     mitre = attack.mitre_mapping([{"id": f"{s['rule']}:{s['id']}", "value": s["value"],
                                    "kind": s["kind"]} for s in strings],
                                  family=target_family, index=attack_index)
-    scan = corpus.scan_rule(rule_text) if (benign_scan and corpus and corpus.available) else \
-        {"available": False, "files_scanned": 0, "hits": []}
+    observed = attack.observed_behaviours(
+        artifact_text, indicators, exclude_ids=[t["id"] for t in mitre["techniques"]],
+        family=target_family, index=attack_index)
+    references = list(dict.fromkeys(
+        src["reference"] for s in strings for src in (s.get("ti") or {}).get("sources") or []
+        if src.get("reference")))
     worst = max(blocks, key=lambda b: rb.FP_ORDER[b["fp_risk"]]) if blocks else None
     fp, fp_reason = (worst["fp_risk"], worst["fp_risk_reason"]) if worst else ("high", "no rule")
     if scan.get("hits"):
@@ -155,8 +194,10 @@ async def analyze_rule(rule_text: str, *, artifact_text: str = "",
         "target_type": " + ".join(b["target_type"] for b in blocks),
         "target_type_reason": "; ".join(b["target_type_reason"] for b in blocks),
         "confidence": blocks[0]["confidence"] if blocks else "low",
+        "confidence_reason": blocks[0]["confidence_reason"] if blocks else "Low: no rule.",
         "fp_risk": fp, "fp_risk_reason": fp_reason,
         "mitre": mitre["techniques"], "mitre_notes": mitre["notes"],
+        "observed": observed["techniques"], "references": references,
         "family_software": mitre["family_software"],
         "benign_scan": scan,
         "ti_pending": ti_pending,
