@@ -122,20 +122,26 @@ async def run_one(artifact: str, data: bytes, config: dict, use_nlp: bool) -> di
     metrics = info.get("metrics") or {}
     strength = {}
     if compiled:
-        # the same strength analysis the app stores (threat intel from the cache)
+        # the same strength analysis the app stores; threat intel comes from the
+        # cache that generation filled, and asks the providers only for what's missing
         family = info.get("target_family") or {}
         intel = await main.analyze_rule(rule_text, artifact_text=text,
                                         target_family=family.get("name"),
-                                        ti_config=main.TI_CONFIG, ti_mode="cache",
-                                        corpus=main.BENIGN, benign_scan=False)
+                                        ti_config=main.TI_CONFIG, ti_mode="network",
+                                        ti_budget=30, corpus=main.BENIGN, benign_scan=False)
         tiers = [s["tier"] for s in intel["strings"]]
+        verdicts = [(s.get("ti") or {}) for s in intel["strings"]]
         strength = {"target_family": family.get("name") or "",
                     "target_type": intel["target_type"], "confidence": intel["confidence"],
                     "fp_risk": intel["fp_risk"], "n_strong": tiers.count("strong"),
                     "n_medium": tiers.count("medium"), "n_weak": tiers.count("weak"),
                     "mitre_techniques": " ".join(t["id"] for t in intel["mitre"]),
-                    "ti_verified": sum(1 for s in intel["strings"]
-                                       if (s.get("ti") or {}).get("verdict") == "verified_family"),
+                    "ti_checked": sum(1 for v in verdicts if v.get("checked")),
+                    "ti_malicious": sum(1 for v in verdicts if v.get("verdict") in (
+                        "verified_family", "verified_other_family", "malicious_unattributed")),
+                    "ti_verified": sum(1 for v in verdicts if v.get("verdict") == "verified_family"),
+                    "ti_known_benign": sum(1 for v in verdicts
+                                           if v.get("verdict") == "known_benign"),
                     "tightened": bool(info.get("tightening"))}
     return {**strength, "rule_text": rule_text, "generated_by": generated_by, "compiled": compiled,
             "compile_error": "" if compiled else message, "repaired": bool(info.get("repaired")),
@@ -155,7 +161,8 @@ COLUMNS = ["artifact", "config", "generated_by", "compiled", "repaired", "latenc
            "n_indicators", "n_strings", "n_dropped", "strings_grounded_ratio",
            "condition_type", "n_required", "rag_sources", "target_family", "target_type",
            "confidence", "fp_risk", "n_strong", "n_medium", "n_weak", "mitre_techniques",
-           "ti_verified", "tightened", "self_match", "core_match",
+           "ti_checked", "ti_malicious", "ti_verified", "ti_known_benign", "tightened",
+           "self_match", "core_match",
            "false_positive_hits", "false_positive_files", "detection_hit", "compile_error"]
 
 async def evaluate(artifacts: dict[str, bytes], benign: dict[str, bytes],
@@ -203,9 +210,10 @@ def _avg(values, digits=2) -> str:
 def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples: bool) -> str:
     lines = ["| Config | Runs | Model answered | Compiled | Repaired | Avg latency (s) | "
              "Avg strings | Grounded strings | Needs >=2 strings | Strong / med / weak (avg) | "
-             "High confidence | FP risk low | Self-match | Strings match | "
+             "High confidence | FP risk low | TI checked / malicious / benign-listed | "
+             "Self-match | Strings match | "
              f"False positives (of {n_benign} benign) |" + (" Detection |" if has_samples else ""),
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|" +
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|" +
              ("---|" if has_samples else "")]
     for config in configs:
         rs = [r for r in rows if r["config"] == config["name"]]
@@ -224,6 +232,9 @@ def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples:
                 f"{_avg([r.get('n_weak') for r in rs], 1)} | "
                 f"{_pct([r.get('confidence') == 'high' for r in rs])} | "
                 f"{_pct([r.get('fp_risk') == 'low' for r in rs])} | "
+                f"{sum(r.get('ti_checked') or 0 for r in rs)} / "
+                f"{sum(r.get('ti_malicious') or 0 for r in rs)} / "
+                f"{sum(r.get('ti_known_benign') or 0 for r in rs)} | "
                 f"{_pct([r['self_match'] for r in rs])} | "
                 f"{_pct([r.get('core_match') for r in rs])} | "
                 f"{_avg(fp_runs)} avg, {sum(1 for v in fp_runs if v)} rule(s) with any |")
@@ -243,6 +254,9 @@ def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples:
         "commands, generic text).",
         "- **High confidence / FP risk low**: share of rules with at least one strong string, "
         "and rated low false-positive risk (see the Strength panel).",
+        "- **TI checked / malicious / benign-listed**: strings (all runs of the config) that a "
+        "threat-intel provider could check; that a feed lists as malicious; that OTX "
+        "whitelists (e.g. api.telegram.org: legitimate, though abused by malware).",
         "- **Self-match**: the whole rule matches the artifact it was generated from. A rule "
         "for a Windows/Linux binary has a file-type check, so it can't match a text report: "
         "**Strings match** tests the same rule without the file-type check.",

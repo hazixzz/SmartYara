@@ -355,7 +355,7 @@ source and a link:
 | `verified_other_family` | Known malicious, but for another family (warning) |
 | `malicious_unattributed` | Known malicious, no family given |
 | `unknown` | No provider knows it (or no key / timeout / rejected key) |
-| `known_benign` | OTX whitelists it (e.g. `example.com`); the string becomes weak |
+| `known_benign` | OTX whitelists it (e.g. `example.com`, or `api.telegram.org`, which malware abuses but every Telegram client contains); the string becomes weak and is not family evidence |
 | `not_applicable` | Not an IOC (API names, text, commands) |
 
 - Results are cached in the `ti_cache` table for `TI_CACHE_TTL_HOURS` (24).

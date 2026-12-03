@@ -65,7 +65,11 @@ class TIConfig:
 _GENERIC_LABELS = {"win", "win32", "win64", "w32", "w64", "elf", "linux", "trojan", "ransom",
                    "ransomware", "malware", "generic", "agent", "heur", "unknown", "msil",
                    "backdoor", "downloader", "dropper", "worm", "virus", "riskware", "apt",
-                   "the", "and", "ransomlocker"}
+                   "the", "and", "ransomlocker",
+                   # categories, not families
+                   "infostealer", "stealer", "rat", "loader", "keylogger", "banker",
+                   "miner", "coinminer", "rootkit", "spyware", "botnet", "bot", "stealc2",
+                   "credential", "credentials", "infostealers", "c2", "payload"}
 
 def family_key(name: Optional[str]) -> Optional[str]:
     """A comparable key for a family name: "LockBit 2.0", "win.lockbit",
@@ -169,6 +173,12 @@ async def _threatfox(client, value, kind, cfg):
                    f"https://threatfox.abuse.ch/ioc/{first.get('id')}/",
                    f"{len(hits)} ThreatFox IOC(s), threat type {first.get('threat_type')}")
 
+_URLHAUS_NOISE = {"automated", "cowrie", "honeypot", "dionaea", "opendir", "payload", "exe",
+                  "dll", "elf", "zip", "rar", "doc", "xls", "js", "vbs", "hta", "sh", "bash",
+                  "arm", "arm7", "mips", "mipsel", "x86", "x86-64", "i686", "powerpc", "sparc",
+                  "m68k", "botnet", "c2", "malware", "malspam", "phishing", "geofenced",
+                  "encrypted", "dropped", "ascii", "script", "bat", "ps1", "mozi-like"}
+
 async def _urlhaus(client, value, kind, cfg):
     if not cfg.abusech_key:
         return _result("skipped", detail="no ABUSECH_AUTH_KEY")
@@ -186,8 +196,13 @@ async def _urlhaus(client, value, kind, cfg):
     if data.get("query_status") != "ok":
         return _result("not_found")
     families = [p.get("signature") for p in data.get("payloads") or []]
-    families += [t for u in data.get("urls") or [] for t in (u.get("tags") or [])]
-    families += data.get("tags") or []
+    if kind == "url":
+        # one URL's tags often carry its family (Mozi, Emotet), mixed with
+        # labels like "honeypot" or "32-bit". A host lookup merges hundreds
+        # of URLs whose tags are mostly campaign names, so it uses only the
+        # payload signatures
+        tags = data.get("tags") or []
+        families += [t for t in tags if t and family_key(t) and t.lower() not in _URLHAUS_NOISE]
     return _result("found", True, families, data.get("urlhaus_reference"),
                    f"URLhaus: {data.get('threat') or str(len(data.get('urls') or [])) + ' URL(s)'}")
 
@@ -319,9 +334,16 @@ def verdict_for(kind: str, results: dict[str, dict], target_family: Optional[str
     if not answered:
         verdict = "unknown"
         notes.append("no provider could check this indicator")
-    elif not found and benign:
+    elif benign:
+        # whitelisted: a legitimate service. Feeds may still list it because
+        # malware abuses it (api.telegram.org) or honeypots logged it
+        # (example.com), but legitimate software contains it too
         verdict = "known_benign"
         notes.append(f"{benign[0]}: a common legitimate indicator, risky in a rule")
+        if found:
+            notes.append("malware abuses this legitimate service"
+                         + (f" ({', '.join(families[:4])})" if families else "")
+                         + ", so it is not evidence of a family")
     elif not found:
         verdict = "unknown"
     elif target_family and any(same_family(f, target_family) for f in families):

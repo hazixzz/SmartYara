@@ -150,7 +150,7 @@ def _otx_and_errors(request: httpx.Request) -> httpx.Response:
     CALLS.append(str(request.url))
     host, path = request.url.host, request.url.path
     if host == "otx.alienvault.com":
-        if "example.com" in path:     # real OTX: 50 pulses, but whitelisted
+        if "example.com" in path or "telegram.org" in path:   # real OTX: whitelisted
             return httpx.Response(200, json={
                 "validation": [{"source": "whitelist", "name": "Whitelisted domain",
                                 "message": "Whitelisted domain example.com"}],
@@ -165,6 +165,18 @@ def _otx_and_errors(request: httpx.Request) -> httpx.Response:
         return httpx.Response(403, json={"query_status": "unknown_auth_key"})
     if host == "threatfox-api.abuse.ch":
         return httpx.Response(429, text="slow down")
+    if b"api.telegram.org" in request.content:   # real URLhaus: abused service
+        return httpx.Response(200, json={"query_status": "ok", "urlhaus_reference":
+                                         "https://urlhaus.abuse.ch/host/api.telegram.org/",
+                                         "urls": [{"tags": ["bio0king", "htlfeb24", "stealer"]}],
+                                         "payloads": [{"signature": "AgentTesla"}]})
+    if b"campaign-host.top" in request.content:   # host lookup: campaign tags only
+        return httpx.Response(200, json={"query_status": "ok", "urls": [
+            {"tags": ["nigalulli", "bookingpdf"]}], "payloads": [{"signature": "RedLineStealer"}]})
+    if b"example.com" in request.content:   # real URLhaus: honeypot downloads
+        return httpx.Response(200, json={"query_status": "ok", "urlhaus_reference":
+                                         "https://urlhaus.abuse.ch/host/example.com/",
+                                         "urls": [{"tags": ["automated", "cowrie", "honeypot"]}]})
     return httpx.Response(200, json={"query_status": "illegal_host"})   # URLhaus
 
 def test_otx_whitelist_and_rejected_keys_are_not_cached():
@@ -188,6 +200,21 @@ def test_otx_whitelist_and_rejected_keys_are_not_cached():
         assert cached == {"otx"}, cached   # only OTX's real answer is cached
         hosts = run(ti.lookup_strings(["host-test.top"], c, use_cache=False))
         assert "urlhaus answered 'illegal_host'" in " ".join(hosts["host-test.top"]["notes"])
+        # an abused legitimate service: whitelisted wins, families only in a note,
+        # and it is not family evidence
+        tg = run(ti.lookup_strings(["api.telegram.org", "campaign-host.top"], c,
+                                   target_family="Infostealer", use_cache=False))
+        assert tg["api.telegram.org"]["verdict"] == "known_benign", tg["api.telegram.org"]
+        assert "AgentTesla" in " ".join(tg["api.telegram.org"]["notes"])
+        fam = resolve_family("Infostealer", [], {"api.telegram.org": tg["api.telegram.org"]})
+        assert all(e["source"] == "llm" for e in fam["evidence"]), fam
+        # a host lookup keeps payload families, not campaign tags
+        assert tg["campaign-host.top"]["families"] == ["RedLineStealer"], tg["campaign-host.top"]
+        # "Infostealer" is a category: no family, no self-conflict
+        assert fam["name"] is None and fam["conflict"] is None, fam
+        named = resolve_family("Infostealer", [], {"x.top": {"verdict": "malicious_unattributed",
+            "sources": [{"provider": "threatfox", "families": ["RedLineStealer"], "reference": ""}]}})
+        assert named["name"] == "RedLineStealer" and named["conflict"] is None, named
     finally:
         ti.httpx.AsyncClient = MockedClient
 

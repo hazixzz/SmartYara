@@ -26,7 +26,12 @@ def resolve_family(llm_family: Optional[str], rag_sources: Optional[list[dict]] 
     The model's suggestion wins if given; otherwise the most common family
     named by threat intel (then RAG). Disagreement is reported, not hidden."""
     evidence = []
-    if llm_family:
+    if llm_family and not family_key(llm_family):
+        # "Infostealer", "RAT": a category, not a family to verify against
+        evidence.append({"source": "llm", "family": llm_family,
+                         "detail": "a malware category, not a specific family"})
+        llm_family = None
+    elif llm_family:
         evidence.append({"source": "llm", "family": llm_family,
                          "detail": "named by the model from the artifact"})
     for s in rag_sources or []:
@@ -34,23 +39,26 @@ def resolve_family(llm_family: Optional[str], rag_sources: Optional[list[dict]] 
             evidence.append({"source": "rag", "family": s["family"],
                              "detail": f"knowledge-base rule {s.get('name')}"})
     for value, v in (ti_verdicts or {}).items():
+        if v.get("verdict") == "known_benign":   # abused legitimate service
+            continue
         for src in v.get("sources", []):
             for fam in src.get("families", []):
                 if family_key(fam):
                     evidence.append({"source": src["provider"], "family": fam,
                                      "detail": f"{value[:60]} ({src.get('reference') or ''})"})
     name = llm_family
+    named = [e for e in evidence if family_key(e["family"])]
     if not name:
-        ti = [e["family"] for e in evidence if e["source"] not in ("llm", "rag")]
+        ti = [e["family"] for e in named if e["source"] not in ("llm", "rag")]
         votes = Counter(family_key(f) for f in ti) or Counter(
-            family_key(e["family"]) for e in evidence)
+            family_key(e["family"]) for e in named)
         if votes:
             top = votes.most_common(1)[0][0]
-            name = next(e["family"] for e in evidence if family_key(e["family"]) == top)
-    keys = {family_key(e["family"]) for e in evidence if family_key(e["family"])}
+            name = next(e["family"] for e in named if family_key(e["family"]) == top)
+    keys = {family_key(e["family"]) for e in named}
     conflict = None
-    if name and any(not same_family(e["family"], name) for e in evidence):
-        others = sorted({e["family"] for e in evidence if not same_family(e["family"], name)})
+    if name and any(not same_family(e["family"], name) for e in named):
+        others = sorted({e["family"] for e in named if not same_family(e["family"], name)})
         conflict = f"sources disagree: {name} vs {', '.join(others[:4])}"
     elif len(keys) > 1 and not name:
         conflict = "sources name different families"
