@@ -1,7 +1,8 @@
 # SmartYARA — Setup Guide
 
 ## Prerequisites
-- Python 3.10+
+- Python 3.11, 3.12 or 3.13 (FastAPI 0.162.6+ needs 3.11 or newer; every
+  package in `requirements.txt` has Windows wheels for these three versions)
 - Flutter SDK 3.x
 - Google Cloud account (for NLP API + Gemini)
 - Git (optional, useful for cloning the repo)
