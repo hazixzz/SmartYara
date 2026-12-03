@@ -6,6 +6,9 @@ from pydantic import BaseModel
 from datetime import datetime, timedelta
 from typing import Optional
 from dotenv import load_dotenv
+from slowapi import Limiter
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 import sqlite3, os, hashlib, jwt, shutil, httpx, json, re, bcrypt, asyncio, time, uuid
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
@@ -93,6 +96,9 @@ async def reject_oversized_uploads(request: Request, call_next):
         except ValueError:
             declared = 0
         if declared > MAX_UPLOAD_BYTES + 64 * 1024:   # allow for multipart overhead
+            audit_now("upload_rejected", request=request,
+                      details={"reason": _too_large_message(), "declared_bytes": declared,
+                               "user_id_in_token": _token_user_id(request)})
             return JSONResponse(status_code=413,
                                 content={"detail": _too_large_message()})
     return await call_next(request)
@@ -134,14 +140,26 @@ YARA_RULE_MIGRATIONS = {
     "current_version": "INTEGER DEFAULT 1",
 }
 
+# Columns added to users for roles, disabling and account lockout
+USER_MIGRATIONS = {
+    "is_active":     "INTEGER DEFAULT 1",
+    "last_login":    "TEXT",
+    "failed_logins": "INTEGER DEFAULT 0",   # consecutive failures, reset on success
+    "locked_until":  "TEXT",                # UTC; login refused until then
+}
+COLUMN_MIGRATIONS = {"users": USER_MIGRATIONS, "yara_rules": YARA_RULE_MIGRATIONS}
+NEWER_TABLES = {"rule_versions", "audit_logs"}
+
 def _backup_before_migration(conn):
     """Copy the DB file once before changing an existing schema."""
     tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "yara_rules" not in tables:
         return   # brand-new database, nothing to protect
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(yara_rules)")}
-    if "rule_versions" in tables and set(YARA_RULE_MIGRATIONS) <= cols:
-        return   # already up to date
+    up_to_date = NEWER_TABLES <= tables and all(
+        set(cols) <= {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for table, cols in COLUMN_MIGRATIONS.items())
+    if up_to_date:
+        return
     backup = f"{DB_PATH}.{datetime.now().strftime('%Y%m%d%H%M%S')}.bak"
     shutil.copy2(DB_PATH, backup)
     print(f"[db] backed up database to {backup} before migrating")
@@ -154,8 +172,12 @@ def init_db():
             id       INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
             password TEXT NOT NULL,
-            role     TEXT DEFAULT 'analyst',
-            created  TEXT DEFAULT CURRENT_TIMESTAMP
+            role     TEXT DEFAULT 'analyst',   -- 'analyst' | 'admin'
+            created  TEXT DEFAULT CURRENT_TIMESTAMP,
+            is_active     INTEGER DEFAULT 1,
+            last_login    TEXT,
+            failed_logins INTEGER DEFAULT 0,
+            locked_until  TEXT
         );
         CREATE TABLE IF NOT EXISTS artifacts (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -205,12 +227,35 @@ def init_db():
             FOREIGN KEY(created_by) REFERENCES users(id),
             UNIQUE(rule_id, version)
         );
+        -- Append-only, hash-chained audit trail (see audit())
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts          TEXT NOT NULL,          -- UTC
+            user_id     INTEGER,                -- NULL for anonymous events
+            username    TEXT,
+            action      TEXT NOT NULL,
+            target_type TEXT,
+            target_id   TEXT,
+            details     TEXT,                   -- JSON
+            ip          TEXT,
+            prev_hash   TEXT NOT NULL,
+            hash        TEXT NOT NULL,
+            FOREIGN KEY(user_id) REFERENCES users(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts);
+        CREATE TRIGGER IF NOT EXISTS audit_logs_no_update
+            BEFORE UPDATE ON audit_logs
+            BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS audit_logs_no_delete
+            BEFORE DELETE ON audit_logs
+            BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
     """)
-    # Migrate databases created before these yara_rules columns existed
-    cols = [r["name"] for r in conn.execute("PRAGMA table_info(yara_rules)")]
-    for col, coltype in YARA_RULE_MIGRATIONS.items():
-        if col not in cols:
-            conn.execute(f"ALTER TABLE yara_rules ADD COLUMN {col} {coltype}")
+    # Migrate databases created before these columns existed
+    for table, migrations in COLUMN_MIGRATIONS.items():
+        cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
+        for col, coltype in migrations.items():
+            if col not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coltype}")
     # Every rule needs a version 1 in its history
     conn.execute("""
         INSERT INTO rule_versions (rule_id, version, rule_text, is_valid, source,
@@ -221,15 +266,19 @@ def init_db():
         WHERE NOT EXISTS (SELECT 1 FROM rule_versions v WHERE v.rule_id = r.id)
     """)
     conn.commit()
-    # Seed an admin user only if ADMIN_PASSWORD is set in the environment
+    # Seed an admin user only if ADMIN_PASSWORD is set in the environment.
+    # An existing account with that name is left unchanged.
     admin_pw = os.getenv("ADMIN_PASSWORD")
     if admin_pw:
+        admin_name = os.getenv("ADMIN_USERNAME", "admin")
         try:
-            conn.execute("INSERT INTO users (username, password, role) VALUES (?, ?, ?)",
-                         (os.getenv("ADMIN_USERNAME", "admin"), hash_password(admin_pw), "admin"))
+            cur = conn.execute("INSERT INTO users (username, password, role) VALUES (?, ?, ?)",
+                               (admin_name, hash_password(admin_pw), "admin"))
+            audit(conn, "admin_seeded", target=("user", cur.lastrowid),
+                  details={"username": admin_name, "source": "ADMIN_PASSWORD in .env"})
             conn.commit()
         except sqlite3.IntegrityError:
-            pass
+            conn.rollback()
     conn.close()
 
 # ── Auth helpers ──────────────────────────────────────────────────────────────
@@ -244,39 +293,168 @@ def verify_password(pw: str, hashed: str) -> bool:
     except ValueError:   # >72 bytes or non-bcrypt hash
         return False
 
-def create_token(data: dict) -> str:
-    payload = data.copy()
-    payload["exp"] = datetime.utcnow() + timedelta(minutes=TOKEN_EXPIRE_MIN)
+def create_token(user) -> str:
+    # The role is included for the UI only; the server always re-reads the
+    # user's current role and status from the DB (see get_current_user)
+    payload = {"sub": user["username"], "id": user["id"], "role": user["role"],
+               "exp": datetime.utcnow() + timedelta(minutes=TOKEN_EXPIRE_MIN)}
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+def utc_now() -> str:
+    return datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+# ── Audit log (misuse case: tampering with or deleting log trails) ───────────
+# Each row stores the hash of the row before it, so changing or removing a row
+# breaks the chain (GET /admin/audit-logs/verify). Triggers block UPDATE/DELETE.
+# Never put passwords, tokens or API keys in `details`.
+AUDIT_GENESIS_HASH = "0" * 64
+
+def _audit_hash(prev_hash: str, ts: str, user_id, username, action: str,
+                target_type, target_id, details, ip) -> str:
+    fields = [prev_hash, ts, user_id, username, action, target_type,
+              target_id, details, ip]
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+def audit(conn, action: str, user=None, request: Optional[Request] = None,
+          target: Optional[tuple] = None, details: Optional[dict] = None):
+    """Append an audit row inside the caller's transaction; the caller commits.
+    `user` is a users row/dict (or None), `target` is (type, id)."""
+    if not conn.in_transaction:
+        # take the write lock now so no other writer can slip in between
+        # reading the last hash and inserting the new row
+        conn.execute("BEGIN IMMEDIATE")
+    last = conn.execute("SELECT hash FROM audit_logs ORDER BY id DESC LIMIT 1").fetchone()
+    prev_hash = last["hash"] if last else AUDIT_GENESIS_HASH
+    ts = utc_now()
+    user_id = user["id"] if user else None
+    username = user["username"] if user else None
+    target_type, target_id = (target[0], str(target[1])) if target else (None, None)
+    details_json = json.dumps(details, sort_keys=True) if details else None
+    ip = client_ip(request)
+    row_hash = _audit_hash(prev_hash, ts, user_id, username, action,
+                           target_type, target_id, details_json, ip)
+    conn.execute(
+        "INSERT INTO audit_logs (ts, user_id, username, action, target_type, target_id, "
+        "details, ip, prev_hash, hash) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (ts, user_id, username, action, target_type, target_id, details_json, ip,
+         prev_hash, row_hash))
+
+def audit_now(action: str, **kwargs):
+    """audit() in its own short transaction, for events with no other DB work."""
+    conn = get_db()
+    try:
+        audit(conn, action, **kwargs)
+        conn.commit()
+    finally:
+        conn.close()
+
+def client_ip(request: Optional[Request]) -> Optional[str]:
+    return request.client.host if request and request.client else None
 
 init_db()
 
-def get_current_user(token: str = Depends(oauth2_scheme)):
+# ── Rate limiting (misuse case: brute-force login) ───────────────────────────
+LOGIN_RATE_LIMIT    = os.getenv("LOGIN_RATE_LIMIT", "5/minute")      # per IP
+REGISTER_RATE_LIMIT = os.getenv("REGISTER_RATE_LIMIT", "3/minute")   # per IP
+UPLOAD_RATE_LIMIT   = os.getenv("UPLOAD_RATE_LIMIT", "10/minute")    # per user
+# Account lockout after repeated failed logins for one username
+LOGIN_MAX_FAILURES = int(os.getenv("LOGIN_MAX_FAILURES", "5"))
+LOCKOUT_MINUTES    = int(os.getenv("LOCKOUT_MINUTES", "15"))
+LOGIN_FAILED_MSG   = "Invalid credentials or account locked"
+
+def _token_user_id(request: Request) -> Optional[int]:
+    """User id from a Bearer token, without a DB lookup (rate-limit key only)."""
+    auth = request.headers.get("authorization", "")
+    if not auth.lower().startswith("bearer "):
+        return None
+    try:
+        return jwt.decode(auth[7:], SECRET_KEY, algorithms=[ALGORITHM]).get("id")
+    except jwt.PyJWTError:
+        return None
+
+def user_rate_key(request: Request) -> str:
+    uid = _token_user_id(request)
+    return f"user:{uid}" if uid else f"ip:{get_remote_address(request)}"
+
+limiter = Limiter(key_func=get_remote_address)
+app.state.limiter = limiter
+
+@app.exception_handler(RateLimitExceeded)
+async def rate_limit_exceeded(request: Request, exc: RateLimitExceeded):
+    uid = _token_user_id(request)
+    conn = get_db()
+    try:
+        user = conn.execute("SELECT id, username FROM users WHERE id=?",
+                            (uid,)).fetchone() if uid else None
+        audit(conn, "rate_limited", user=user, request=request,
+              details={"path": request.url.path, "limit": str(exc.detail)})
+        conn.commit()
+    finally:
+        conn.close()
+    return JSONResponse(status_code=429, content={
+        "detail": f"Too many requests (limit: {exc.detail}). "
+                  f"Please wait a minute and try again."})
+
+# ── Current user and roles (misuse case: privilege escalation) ───────────────
+ROLES = ("analyst", "admin")
+
+def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
+    """Loads the user from the DB on every request, so role changes and
+    disabling an account take effect immediately (the token's role is ignored)."""
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        username = payload.get("sub")
-        if not username:
-            raise HTTPException(status_code=401, detail="Invalid token")
-        return payload
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid token")
+    conn = get_db()
+    user = conn.execute(
+        "SELECT id, username, role, is_active, last_login FROM users WHERE id=?",
+        (payload.get("id"),)).fetchone()
+    conn.close()
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    if not user["is_active"]:
+        raise HTTPException(status_code=401, detail="Account disabled")
+    user = dict(user)
+    user["sub"] = user["username"]   # older code and clients read "sub"
+    return user
+
+def require_admin(user=Depends(get_current_user)) -> dict:
+    if user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
 
 # ── Auth routes ───────────────────────────────────────────────────────────────
+MAX_USERNAME_LENGTH = 50
+
 class RegisterRequest(BaseModel):
     username: str
     password: str
+    # any other field, e.g. "role", is ignored: register only creates analysts
 
-@app.post("/auth/register")
-def register(req: RegisterRequest):
-    if len(req.password.encode()) > MAX_PASSWORD_BYTES:
+def _check_credentials(username: str, password: str) -> str:
+    username = username.strip()
+    if not username or len(username) > MAX_USERNAME_LENGTH:
+        raise HTTPException(status_code=400,
+                            detail=f"Username must be 1-{MAX_USERNAME_LENGTH} characters")
+    if not password:
+        raise HTTPException(status_code=400, detail="Password is required")
+    if len(password.encode()) > MAX_PASSWORD_BYTES:
         raise HTTPException(status_code=400,
                             detail=f"Password must be at most {MAX_PASSWORD_BYTES} bytes")
+    return username
+
+@app.post("/auth/register")
+@limiter.limit(lambda: REGISTER_RATE_LIMIT)
+def register(request: Request, req: RegisterRequest):
+    username = _check_credentials(req.username, req.password)
     conn = get_db()
     try:
-        conn.execute("INSERT INTO users (username, password) VALUES (?, ?)",
-                     (req.username, hash_password(req.password)))
+        cur = conn.execute("INSERT INTO users (username, password, role) VALUES (?, ?, 'analyst')",
+                           (username, hash_password(req.password)))
+        audit(conn, "register", user={"id": cur.lastrowid, "username": username},
+              request=request, target=("user", cur.lastrowid))
         conn.commit()
         return {"message": "User registered successfully"}
     except sqlite3.IntegrityError:
@@ -284,17 +462,67 @@ def register(req: RegisterRequest):
     finally:
         conn.close()
 
+# bcrypt hash of a random password: checked when the username doesn't exist,
+# so a login takes the same time whether or not the account exists
+_DUMMY_HASH = bcrypt.hashpw(os.urandom(16), bcrypt.gensalt()).decode()
+
 @app.post("/auth/login")
-def login(form: OAuth2PasswordRequestForm = Depends()):
+@limiter.limit(lambda: LOGIN_RATE_LIMIT)
+def login(request: Request, form: OAuth2PasswordRequestForm = Depends()):
     conn = get_db()
-    user = conn.execute(
-        "SELECT * FROM users WHERE username=?", (form.username,)
-    ).fetchone()
-    conn.close()
-    if not user or not verify_password(form.password, user["password"]):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    token = create_token({"sub": user["username"], "role": user["role"], "id": user["id"]})
-    return {"access_token": token, "token_type": "bearer",
+    try:
+        user = conn.execute("SELECT * FROM users WHERE username=?",
+                            (form.username,)).fetchone()
+        if not user:
+            verify_password(form.password, _DUMMY_HASH)
+            audit(conn, "login_failed", request=request,
+                  details={"username": form.username[:MAX_USERNAME_LENGTH],
+                           "reason": "unknown user"})
+            conn.commit()
+            raise HTTPException(status_code=401, detail=LOGIN_FAILED_MSG)
+
+        now = utc_now()
+        password_ok = verify_password(form.password, user["password"])
+        if user["locked_until"] and user["locked_until"] > now:
+            # same message as a wrong password, even if this one is right
+            audit(conn, "login_blocked_locked", user=user, request=request,
+                  target=("user", user["id"]), details={"locked_until": user["locked_until"]})
+            conn.commit()
+            raise HTTPException(status_code=401, detail=LOGIN_FAILED_MSG)
+
+        if not password_ok:
+            failures = (user["failed_logins"] or 0) + 1
+            if failures >= LOGIN_MAX_FAILURES:
+                until = (datetime.utcnow() + timedelta(minutes=LOCKOUT_MINUTES)
+                         ).strftime("%Y-%m-%d %H:%M:%S")
+                conn.execute("UPDATE users SET failed_logins=0, locked_until=? WHERE id=?",
+                             (until, user["id"]))
+                audit(conn, "account_locked", user=user, request=request,
+                      target=("user", user["id"]),
+                      details={"failed_logins": failures, "locked_until": until})
+            else:
+                conn.execute("UPDATE users SET failed_logins=? WHERE id=?",
+                             (failures, user["id"]))
+                audit(conn, "login_failed", user=user, request=request,
+                      target=("user", user["id"]),
+                      details={"reason": "wrong password", "failed_logins": failures})
+            conn.commit()
+            raise HTTPException(status_code=401, detail=LOGIN_FAILED_MSG)
+
+        if not user["is_active"]:
+            # the password was right, so saying why doesn't reveal anything new
+            audit(conn, "login_failed", user=user, request=request,
+                  target=("user", user["id"]), details={"reason": "account disabled"})
+            conn.commit()
+            raise HTTPException(status_code=401, detail="Account disabled")
+
+        conn.execute("UPDATE users SET failed_logins=0, locked_until=NULL, last_login=? "
+                     "WHERE id=?", (now, user["id"]))
+        audit(conn, "login_success", user=user, request=request, target=("user", user["id"]))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"access_token": create_token(user), "token_type": "bearer",
             "username": user["username"], "role": user["role"]}
 
 @app.get("/auth/me")
@@ -623,10 +851,16 @@ async def read_checked_upload(file: UploadFile) -> tuple[bytes, str]:
     return content, ext
 
 @app.post("/artifacts/upload")
-async def upload_artifact(file: UploadFile = File(...),
+@limiter.limit(lambda: UPLOAD_RATE_LIMIT, key_func=user_rate_key)
+async def upload_artifact(request: Request, file: UploadFile = File(...),
                           user=Depends(get_current_user)):
-    content, ext = await read_checked_upload(file)
     display_name = clean_display_name(file.filename)
+    try:
+        content, ext = await read_checked_upload(file)
+    except HTTPException as e:
+        audit_now("upload_rejected", user=user, request=request,
+                  details={"filename": display_name, "reason": e.detail})
+        raise
     filehash = hashlib.sha256(content).hexdigest()
     # never build the path from the client's filename
     filepath = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}.{ext}")
@@ -668,6 +902,10 @@ async def upload_artifact(file: UploadFile = File(...),
     rule_id = cur.lastrowid
     _add_version(conn, rule_id, 1, rule_text, is_valid, validation_msg,
                  "generated", None, user["id"])
+    audit(conn, "upload", user=user, request=request, target=("artifact", artifact_id),
+          details={"filename": display_name, "filehash": filehash, "rule_id": rule_id,
+                   "generated_by": generated_by, "is_valid": is_valid,
+                   "indicators": len(indicators)})
     conn.commit()
     conn.close()
 
@@ -807,7 +1045,8 @@ def _add_version(conn, rule_id: int, version: int, rule_text: str, is_valid: boo
 def _save_new_version(conn, rule, rule_text: str, is_valid: bool, validation_msg: str,
                       source: str, change_note: Optional[str], user) -> int:
     """Append a version and make it current. History is never overwritten,
-    and any change sends an approved rule back to draft for re-approval."""
+    and any change sends an approved rule back to draft for re-approval.
+    The caller audits and commits, so both land in one transaction."""
     version = conn.execute("SELECT COALESCE(MAX(version), 0) + 1 FROM rule_versions "
                            "WHERE rule_id=?", (rule["id"],)).fetchone()[0]
     _add_version(conn, rule["id"], version, rule_text, is_valid, validation_msg,
@@ -817,8 +1056,15 @@ def _save_new_version(conn, rule, rule_text: str, is_valid: bool, validation_msg
         "approved_by=NULL, approved_at=NULL, checklist=NULL WHERE id=?",
         (rule_text, 1 if is_valid else 0, version, rule["id"])
     )
-    conn.commit()
     return version
+
+def _approval_revoked(rule) -> Optional[dict]:
+    """What an edit/restore takes away, for the audit log (the rule row
+    itself forgets its approver once it goes back to draft)."""
+    if rule["status"] != "approved":
+        return None
+    return {"approved_by": rule["approved_by"], "approved_at": rule["approved_at"],
+            "approved_version": rule["current_version"]}
 
 def _rule_summary(conn, rule_id: int) -> dict:
     rule = conn.execute(
@@ -829,7 +1075,8 @@ def _rule_summary(conn, rule_id: int) -> dict:
     return dict(rule)
 
 @app.put("/rules/{rule_id}")
-def edit_rule(rule_id: int, req: RuleEditRequest, user=Depends(get_current_user)):
+def edit_rule(rule_id: int, req: RuleEditRequest, request: Request,
+              user=Depends(get_current_user)):
     rule_text = req.rule_text.strip()
     if not rule_text:
         raise HTTPException(status_code=400, detail="Rule text is empty")
@@ -848,6 +1095,10 @@ def edit_rule(rule_id: int, req: RuleEditRequest, user=Depends(get_current_user)
         conn.close()
         raise HTTPException(status_code=422, detail=f"Rule does not compile: {msg}")
     version = _save_new_version(conn, rule, rule_text, True, msg, "edited", note, user)
+    audit(conn, "rule_edit", user=user, request=request, target=("rule", rule_id),
+          details={"artifact_id": rule["artifact_id"], "version": version,
+                   "change_note": note, "approval_revoked": _approval_revoked(rule)})
+    conn.commit()
     result = _rule_summary(conn, rule_id)
     conn.close()
     return {"message": f"Saved as version {version}", "rule": result}
@@ -878,7 +1129,8 @@ def get_version(rule_id: int, version: int, user=Depends(get_current_user)):
     return dict(row)
 
 @app.post("/rules/{rule_id}/versions/{version}/restore")
-def restore_version(rule_id: int, version: int, user=Depends(get_current_user)):
+def restore_version(rule_id: int, version: int, request: Request,
+                    user=Depends(get_current_user)):
     conn = get_db()
     rule = _owned_rule(conn, rule_id, user)
     old = conn.execute("SELECT rule_text FROM rule_versions WHERE rule_id=? AND version=?",
@@ -893,13 +1145,19 @@ def restore_version(rule_id: int, version: int, user=Depends(get_current_user)):
     is_valid, msg = validate_yara(old["rule_text"])
     new_version = _save_new_version(conn, rule, old["rule_text"], is_valid, msg,
                                     "restored", f"Restored from version {version}", user)
+    audit(conn, "rule_restore", user=user, request=request, target=("rule", rule_id),
+          details={"artifact_id": rule["artifact_id"], "restored_from": version,
+                   "new_version": new_version, "is_valid": is_valid,
+                   "approval_revoked": _approval_revoked(rule)})
+    conn.commit()
     result = _rule_summary(conn, rule_id)
     conn.close()
     return {"message": f"Version {version} restored as version {new_version}",
             "rule": result}
 
 @app.post("/rules/{rule_id}/approve")
-def approve_rule(rule_id: int, req: ApproveRequest, user=Depends(get_current_user)):
+def approve_rule(rule_id: int, req: ApproveRequest, request: Request,
+                 user=Depends(get_current_user)):
     conn = get_db()
     rule = _owned_rule(conn, rule_id, user)
     if rule["status"] == "approved":
@@ -917,31 +1175,40 @@ def approve_rule(rule_id: int, req: ApproveRequest, user=Depends(get_current_use
         raise HTTPException(status_code=400,
                             detail=f"Cannot approve a rule that does not compile: {msg}")
     checklist = {item: True for item in REVIEW_CHECKLIST}
+    approved_at = utc_now()
     conn.execute(
         "UPDATE yara_rules SET status='approved', approved_by=?, approved_at=?, checklist=? "
         "WHERE id=?",
-        (user["id"], datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
-         json.dumps(checklist), rule_id))
+        (user["id"], approved_at, json.dumps(checklist), rule_id))
+    # the permanent record of this approval (an edit later clears it on the rule)
+    audit(conn, "rule_approve", user=user, request=request, target=("rule", rule_id),
+          details={"artifact_id": rule["artifact_id"], "version": rule["current_version"],
+                   "approved_at": approved_at, "checklist": checklist})
     conn.commit()
     result = _rule_summary(conn, rule_id)
     conn.close()
     return {"message": "Rule approved", "rule": result}
 
 @app.get("/rules/{rule_id}/export")
-def export_rule(rule_id: int, user=Depends(get_current_user)):
+def export_rule(rule_id: int, request: Request, user=Depends(get_current_user)):
     conn = get_db()
     _owned_rule(conn, rule_id, user)
     rule = _rule_summary(conn, rule_id)
-    conn.close()
     if rule["status"] != "approved":
+        conn.close()
         raise HTTPException(status_code=409, detail="Only approved rules can be exported")
     match = re.search(r'\brule\s+([A-Za-z_]\w*)', rule["rule_text"])
     name = match.group(1) if match else f"smartyara_rule_{rule_id}"
+    audit(conn, "rule_export", user=user, request=request, target=("rule", rule_id),
+          details={"artifact_id": rule["artifact_id"], "version": rule["current_version"],
+                   "filename": f"{name}.yar"})
+    conn.commit()
+    conn.close()
     header = (f"// Generated by SmartYARA\n"
               f"// Rule ID: {rule_id}, version {rule['current_version']}\n"
               f"// Approved by: {rule['approved_by_name']} at {rule['approved_at']} UTC\n"
               f"// Generated by: {rule['generated_by'] or 'unknown'}\n"
-              f"// Exported: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')} UTC\n\n")
+              f"// Exported: {utc_now()} UTC\n\n")
     return Response(content=header + rule["rule_text"] + "\n",
                     media_type="text/plain; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{name}.yar"'})
@@ -974,3 +1241,204 @@ def dashboard_stats(user=Depends(get_current_user)):
         "approved_rules":   approved_rules,
         "draft_rules":      total_rules - approved_rules,
     }
+
+# ── Admin: Manage Users (misuse case: privilege escalation) ──────────────────
+class AdminCreateUserRequest(BaseModel):
+    username: str
+    password: str
+    role: str = "analyst"
+
+class AdminUpdateUserRequest(BaseModel):
+    role: Optional[str] = None
+    is_active: Optional[bool] = None
+    unlock: Optional[bool] = None   # clear a login lockout
+
+class ResetPasswordRequest(BaseModel):
+    new_password: str
+
+def _public_user(row) -> dict:
+    locked = row["locked_until"] if row["locked_until"] and row["locked_until"] > utc_now() else None
+    return {"id": row["id"], "username": row["username"], "role": row["role"],
+            "is_active": bool(row["is_active"]), "created": row["created"],
+            "last_login": row["last_login"], "locked_until": locked,
+            "failed_logins": row["failed_logins"] or 0}
+
+def _get_user_or_404(conn, user_id: int):
+    row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="User not found")
+    return row
+
+def _check_role(role: str):
+    if role not in ROLES:
+        raise HTTPException(status_code=400, detail=f"role must be one of: {', '.join(ROLES)}")
+
+def check_admin_change(conn, actor_id: Optional[int], target, new_role: str,
+                       new_active: bool) -> Optional[str]:
+    """Why this role/status change is not allowed, or None if it's fine.
+    Through the API the actor is always an active admin, so the self-change
+    rule already protects the last admin; the second check also covers any
+    other caller (e.g. a future admin script)."""
+    loses_admin = target["role"] == "admin" and bool(target["is_active"]) and \
+        (new_role != "admin" or not new_active)
+    if not loses_admin:
+        return None
+    if actor_id == target["id"]:
+        return "You can't remove your own admin role or disable your own account"
+    others = conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND is_active=1 "
+                          "AND id<>?", (target["id"],)).fetchone()[0]
+    if others == 0:
+        return "Can't demote or disable the last active admin"
+    return None
+
+@app.get("/admin/users")
+def admin_list_users(admin=Depends(require_admin)):
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM users ORDER BY id").fetchall()
+    conn.close()
+    return [_public_user(r) for r in rows]
+
+@app.post("/admin/users")
+def admin_create_user(req: AdminCreateUserRequest, request: Request,
+                      admin=Depends(require_admin)):
+    username = _check_credentials(req.username, req.password)
+    _check_role(req.role)
+    conn = get_db()
+    try:
+        cur = conn.execute("INSERT INTO users (username, password, role) VALUES (?, ?, ?)",
+                           (username, hash_password(req.password), req.role))
+        audit(conn, "admin_user_create", user=admin, request=request,
+              target=("user", cur.lastrowid), details={"username": username, "role": req.role})
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
+        return _public_user(row)
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=400, detail="Username already exists")
+    finally:
+        conn.close()
+
+@app.patch("/admin/users/{user_id}")
+def admin_update_user(user_id: int, req: AdminUpdateUserRequest, request: Request,
+                      admin=Depends(require_admin)):
+    conn = get_db()
+    target = _get_user_or_404(conn, user_id)
+    new_role = target["role"] if req.role is None else req.role
+    new_active = bool(target["is_active"]) if req.is_active is None else req.is_active
+    _check_role(new_role)
+    refusal = check_admin_change(conn, admin["id"], target, new_role, new_active)
+    if refusal:
+        conn.close()
+        raise HTTPException(status_code=400, detail=refusal)
+
+    changes = {}
+    if new_role != target["role"]:
+        changes["role"] = [target["role"], new_role]
+    if new_active != bool(target["is_active"]):
+        changes["is_active"] = [bool(target["is_active"]), new_active]
+    if req.unlock and (target["locked_until"] or target["failed_logins"]):
+        changes["unlocked"] = True
+    if not changes:
+        conn.close()
+        raise HTTPException(status_code=400, detail="No changes")
+
+    conn.execute("UPDATE users SET role=?, is_active=? WHERE id=?",
+                 (new_role, 1 if new_active else 0, target["id"]))
+    if "unlocked" in changes:
+        conn.execute("UPDATE users SET failed_logins=0, locked_until=NULL WHERE id=?",
+                     (target["id"],))
+    audit(conn, "admin_user_update", user=admin, request=request,
+          target=("user", target["id"]),
+          details={"username": target["username"], "changes": changes})
+    conn.commit()
+    row = conn.execute("SELECT * FROM users WHERE id=?", (target["id"],)).fetchone()
+    conn.close()
+    return _public_user(row)
+
+@app.post("/admin/users/{user_id}/reset-password")
+def admin_reset_password(user_id: int, req: ResetPasswordRequest, request: Request,
+                         admin=Depends(require_admin)):
+    conn = get_db()
+    target = _get_user_or_404(conn, user_id)
+    try:
+        _check_credentials(target["username"], req.new_password)
+    except HTTPException:
+        conn.close()
+        raise
+    # a reset also clears any lockout
+    conn.execute("UPDATE users SET password=?, failed_logins=0, locked_until=NULL WHERE id=?",
+                 (hash_password(req.new_password), target["id"]))
+    audit(conn, "admin_password_reset", user=admin, request=request,
+          target=("user", target["id"]), details={"username": target["username"]})
+    conn.commit()
+    conn.close()
+    return {"message": f"Password reset for {target['username']}"}
+
+# ── Admin: audit log ──────────────────────────────────────────────────────────
+@app.get("/admin/audit-logs")
+def admin_audit_logs(user: Optional[str] = None, action: Optional[str] = None,
+                     date_from: Optional[str] = None, date_to: Optional[str] = None,
+                     limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0),
+                     admin=Depends(require_admin)):
+    """Newest first. `user` is a username (exact match), dates are YYYY-MM-DD (UTC)."""
+    where, params = [], []
+    if user:
+        where.append("username=?")
+        params.append(user)
+    if action:
+        where.append("action=?")
+        params.append(action)
+    start, end = _parse_date(date_from, "date_from"), _parse_date(date_to, "date_to")
+    if start:
+        where.append("ts >= ?")
+        params.append(start)
+    if end:
+        where.append("ts < date(?, '+1 day')")
+        params.append(end)
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    conn = get_db()
+    total = conn.execute(f"SELECT COUNT(*) FROM audit_logs {clause}", params).fetchone()[0]
+    rows = conn.execute(f"SELECT * FROM audit_logs {clause} ORDER BY id DESC LIMIT ? OFFSET ?",
+                        params + [limit, offset]).fetchall()
+    actions = [r[0] for r in conn.execute("SELECT DISTINCT action FROM audit_logs ORDER BY 1")]
+    conn.close()
+    items = []
+    for r in rows:
+        item = dict(r)
+        item["details"] = json.loads(r["details"]) if r["details"] else None
+        items.append(item)
+    return {"total": total, "limit": limit, "offset": offset,
+            "items": items, "actions": actions}
+
+def verify_audit_chain(conn) -> dict:
+    """Recomputes every row's hash in order. Reports the first row whose
+    content was changed, or whose link to the previous row is broken
+    (a row before it was changed, removed or inserted)."""
+    expected_prev, checked, last = AUDIT_GENESIS_HASH, 0, None
+    for r in conn.execute("SELECT * FROM audit_logs ORDER BY id"):
+        checked += 1
+        if r["prev_hash"] != expected_prev:
+            return {"ok": False, "checked": checked, "first_broken_id": r["id"],
+                    "reason": "Link to the previous row is broken "
+                              "(a row was changed, removed or inserted before this one)"}
+        recomputed = _audit_hash(r["prev_hash"], r["ts"], r["user_id"], r["username"],
+                                 r["action"], r["target_type"], r["target_id"],
+                                 r["details"], r["ip"])
+        if recomputed != r["hash"]:
+            return {"ok": False, "checked": checked, "first_broken_id": r["id"],
+                    "reason": "Row content does not match its hash (the row was changed)"}
+        expected_prev, last = r["hash"], r
+    return {"ok": True, "checked": checked, "first_broken_id": None, "reason": None,
+            "last_id": last["id"] if last else None,
+            "last_hash": last["hash"] if last else AUDIT_GENESIS_HASH}
+
+@app.get("/admin/audit-logs/verify")
+def admin_verify_audit_logs(request: Request, admin=Depends(require_admin)):
+    conn = get_db()
+    result = verify_audit_chain(conn)
+    audit(conn, "admin_audit_verify", user=admin, request=request,
+          details={"ok": result["ok"], "checked": result["checked"],
+                   "first_broken_id": result["first_broken_id"]})
+    conn.commit()
+    conn.close()
+    return result
