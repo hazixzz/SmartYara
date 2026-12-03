@@ -2,7 +2,7 @@
 lockout, audit log, prompt injection, encryption at rest and CORS.
 Run from backend/: python test_phase2a.py  (also works with pytest).
 Uses a temporary DB and upload folder and never calls Gemini or Ollama."""
-import asyncio, os, sqlite3, subprocess, sys, tempfile
+import asyncio, json, os, sqlite3, subprocess, sys, tempfile
 from cryptography.fernet import Fernet
 
 BACKEND = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +21,7 @@ os.environ.update({
     "ADMIN_USERNAME": ADMIN_NAME,
     "ADMIN_PASSWORD": ADMIN_PW,
     "FRONTEND_ORIGINS": "https://smartyara.example",
+    "RAG_ENABLED": "false",     # RAG is tested in test_phase2b with a fake KB
     # the real defaults, so the limits are tested as configured
     "LOGIN_RATE_LIMIT": "5/minute",
     "REGISTER_RATE_LIMIT": "3/minute",
@@ -390,8 +391,15 @@ def test_detect_injection_patterns():
 
 def test_injection_is_flagged_and_kept_out_of_the_prompt():
     captured = {}
-    async def capture_ollama(model, system, prompt):
+    async def capture_ollama(model, system, prompt, schema=None):
         captured["system"], captured["prompt"] = system, prompt
+        if schema:   # structured output (Phase 2B): answer with JSON like the model
+            return json.dumps({
+                "rule_name": "Injector", "description": "test", "threat_level": "high",
+                "tags": [], "rationale": "test",
+                "strings": [{"id": "a", "kind": "text", "value": "CreateProcessA"},
+                            {"id": "b", "kind": "text", "value": "injector.top"}],
+                "condition": {"type": "n_of", "n": 2}}), ""
         return GOOD_RULE, ""
     original_generate, original_ollama = main.generate_yara_rule, main._call_ollama
     main.generate_yara_rule = REAL_GENERATE   # real prompt building, fake Ollama call

@@ -20,6 +20,7 @@ os.environ.update({
     "LOGIN_RATE_LIMIT": "1000/minute",
     "REGISTER_RATE_LIMIT": "1000/minute",
     "UPLOAD_RATE_LIMIT": "1000/minute",
+    "RAG_ENABLED": "false",     # never depend on a local Ollama/KB
 })
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.chdir(TMP)

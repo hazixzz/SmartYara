@@ -18,3 +18,9 @@ build/
 
 # Database backups made before schema migrations
 *.bak
+
+# RAG knowledge base (built locally by backend/rag/build_kb.py) and downloaded rules
+backend/rag/kb.sqlite*
+backend/rag/downloads/
+# evaluation outputs
+backend/eval/out/
