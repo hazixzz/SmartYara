@@ -36,6 +36,7 @@ os.environ["ADMIN_PASSWORD"] = ""
 sys.path.insert(0, BACKEND)
 import main   # noqa: E402
 import yara   # noqa: E402
+from validation import env1   # noqa: E402
 
 DEFAULT_CONFIGS = ["gemini:structured:rag", "gemini:raw:norag",
                    "ollama:structured:rag", "ollama:raw:norag", "template"]
@@ -77,13 +78,9 @@ def parse_config(name: str) -> dict:
     return {"name": name, "provider": parts[0], "structured": parts[1] == "structured",
             "rag": parts[2] == "rag", "tiered": len(parts) == 3 or parts[3] == "tiered"}
 
-def strip_type_guards(rule_text: str) -> str:
-    """The rule without its file-type checks, to test whether the strings
-    part matches a text artifact (a PE rule can't match a text report)."""
-    from intel.filetype import TYPE_GUARDS
-    for guard in sorted((g for g in TYPE_GUARDS.values() if g), key=len, reverse=True):
-        rule_text = rule_text.replace(f"{guard} and ", "")
-    return rule_text
+# the rule without its file-type checks, to test whether the strings part
+# matches a text artifact (a PE rule can't match a text report)
+strip_type_guards = env1.strip_type_guards
 
 def read_text_files(folder: str) -> dict[str, bytes]:
     files = {}
@@ -128,11 +125,36 @@ async def run_one(artifact: str, data: bytes, config: dict, use_nlp: bool) -> di
         intel = await main.analyze_rule(rule_text, artifact_text=text,
                                         target_family=family.get("name"),
                                         ti_config=main.TI_CONFIG, ti_mode="network",
-                                        ti_budget=30, corpus=main.BENIGN, benign_scan=False)
+                                        ti_budget=30, corpus=main.BENIGN, benign_scan=True,
+                                        indicators=indicators)
         tiers = [s["tier"] for s in intel["strings"]]
         verdicts = [(s.get("ti") or {}) for s in intel["strings"]]
+        # Environment 1, exactly as the app runs it after generation
+        report = env1.run_env1(rule_text, intel=intel, artifact_text=text,
+                               indicators=indicators,
+                               ti_providers=main.providers_status(main.TI_CONFIG))
+        statuses = [c["status"] for c in report["checks"]]
+        x_check = next(c for c in report["checks"] if c["id"] == "compile_yara_x")
+        # every text string of the PE / ransom-note rules carries "wide"
+        wide_types = {b["name"] for b in intel["blocks"]
+                      if b["target_type"] in ("windows_pe", "ransom_note")}
+        text_lines = [line for name, block in env1.split_rules(rule_text) if name in wide_types
+                      for line in block.splitlines()
+                      if line.strip().startswith("$") and '= "' in line]
+        strength_env1 = {
+            "env1_status": report["overall"], "n_pass": statuses.count("pass"),
+            "n_warn": statuses.count("warn"), "n_fail": statuses.count("fail"),
+            "yara_x_ok": x_check["status"] == "pass",
+            "benign_hits": len((intel.get("benign_scan") or {}).get("hits") or []),
+            "n_strong_medium": tiers.count("strong") + tiers.count("medium"),
+            "has_wide": bool(text_lines) and all(" wide" in l for l in text_lines),
+            "companion_rule": len(intel["blocks"]) > 1,
+            "detected_techniques": " ".join(t["id"] for t in intel["mitre"]),
+            "observed_behaviours": " ".join(t["id"] for t in intel.get("observed") or []),
+            "env1_fails": "; ".join(c["id"] for c in report["checks"] if c["status"] == "fail")}
         strength = {"target_family": family.get("name") or "",
-                    "target_type": intel["target_type"], "confidence": intel["confidence"],
+                    "target_type": intel["target_type"],
+                    "confidence": report["confidence"]["level"], **strength_env1,
                     "fp_risk": intel["fp_risk"], "n_strong": tiers.count("strong"),
                     "n_medium": tiers.count("medium"), "n_weak": tiers.count("weak"),
                     "mitre_techniques": " ".join(t["id"] for t in intel["mitre"]),
@@ -162,6 +184,9 @@ COLUMNS = ["artifact", "config", "generated_by", "compiled", "repaired", "latenc
            "condition_type", "n_required", "rag_sources", "target_family", "target_type",
            "confidence", "fp_risk", "n_strong", "n_medium", "n_weak", "mitre_techniques",
            "ti_checked", "ti_malicious", "ti_verified", "ti_known_benign", "tightened",
+           "env1_status", "n_pass", "n_warn", "n_fail", "env1_fails", "yara_x_ok",
+           "benign_hits", "n_strong_medium", "has_wide", "companion_rule",
+           "detected_techniques", "observed_behaviours",
            "self_match", "core_match",
            "false_positive_hits", "false_positive_files", "detection_hit", "compile_error"]
 
@@ -241,6 +266,29 @@ def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples:
         if has_samples:
             line += f" {_pct([r['detection_hit'] for r in rs])} |"
         lines.append(line)
+    # Environment 1 (static validation), per configuration
+    lines += ["", "**Environment 1 (static validation)**", "",
+              "| Config | Env1 pass / warn / fail | Checks pass / warn / fail (avg) | YARA-X ok | "
+              "Clean-file hits | TI-verified strings | Strong+medium (avg) | ascii wide on PE text | "
+              "Companion note rule | Confidence high / med / low | Detected / observed techniques (avg) |",
+              "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for config in configs:
+        rs = [r for r in rows if r["config"] == config["name"] and r.get("env1_status")]
+        if not rs:
+            continue
+        st = [r["env1_status"] for r in rs]
+        conf = [r.get("confidence") for r in rs]
+        count = lambda v: len(str(v).split()) if v else 0
+        lines.append(
+            f"| {config['name']} | {st.count('pass')} / {st.count('warn')} / {st.count('fail')} | "
+            f"{_avg([r['n_pass'] for r in rs], 1)} / {_avg([r['n_warn'] for r in rs], 1)} / "
+            f"{_avg([r['n_fail'] for r in rs], 1)} | {_pct([r['yara_x_ok'] for r in rs])} | "
+            f"{sum(r['benign_hits'] for r in rs)} | {sum(r.get('ti_verified') or 0 for r in rs)} | "
+            f"{_avg([r['n_strong_medium'] for r in rs], 1)} | {_pct([r['has_wide'] for r in rs])} | "
+            f"{sum(1 for r in rs if r['companion_rule'])} | "
+            f"{conf.count('high')} / {conf.count('medium')} / {conf.count('low')} | "
+            f"{_avg([count(r['detected_techniques']) for r in rs], 1)} / "
+            f"{_avg([count(r['observed_behaviours']) for r in rs], 1)} |")
     notes = [
         "",
         "- **Model answered**: share of runs where the configured model produced the rule "
@@ -261,6 +309,10 @@ def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples:
         "for a Windows/Linux binary has a file-type check, so it can't match a text report: "
         "**Strings match** tests the same rule without the file-type check.",
         "- **False positives**: matches on the clean files; lower is better.",
+        "- **Environment 1**: the app's static validation (validation/env1.py) of each rule. "
+        "A rule never reaches high confidence before a SIEM-lab test (Phase 3B), so high is "
+        "always 0 here. Detected techniques have evidence in the rule; observed behaviours "
+        "only in the artifact.",
     ]
     return "\n".join(lines + notes) + "\n"
 

@@ -190,13 +190,18 @@ def observed_behaviours(artifact_text: str, indicators: Optional[list[dict]] = N
     clean software uses them too. Shown to the analyst and in the rationale,
     never written into the rule's meta. Same mapping and STIX validation as
     the detected techniques."""
-    from intel.classify import classify_string
+    from intel.classify import NOTE_WORDS, classify_string
     pseudo = []
     for n, line in enumerate((artifact_text or "").splitlines(), 1):
         line = line.strip()
-        if line:
-            pseudo.append({"id": f"line {n}", "value": line[:MAX_EVIDENCE_LINE * 3],
-                           "kind": classify_string(line)})
+        if not line:
+            continue
+        kind = classify_string(line)
+        if kind == "ransom_note_text" and \
+                sum(1 for w in NOTE_WORDS if w in line.lower()) < 2:
+            # "Tags: lockbit, ransomware" is the analyst's prose, not note text
+            kind = "generic_text"
+        pseudo.append({"id": f"line {n}", "value": line[:MAX_EVIDENCE_LINE * 3], "kind": kind})
     for ind in indicators or []:
         value = str(ind.get("value", ""))
         pseudo.append({"id": "indicator", "value": value, "kind": classify_string(value)})
