@@ -5,10 +5,11 @@ Run from backend/:
   python eval/run_eval.py --artifacts my_artifacts/ --benign clean_files/ \\
       --samples malware_samples/ --configs gemini:structured:rag,ollama:raw:norag
 
-A configuration is provider:mode:rag
+A configuration is provider:mode:rag[:policy]
   provider  gemini | ollama | chain (Gemini, then Ollama, as in the app)
   mode      structured | raw        (JSON + rule builder, or the old raw YARA)
   rag       rag | norag
+  policy    tiered (default, Phase 2C string tiers) | basic (Phase 2B builder)
 or just "template" for the no-LLM baseline. If a model fails, the pipeline
 falls back as in the app, so check the generated_by column.
 
@@ -65,13 +66,24 @@ DRY_RUN_BENIGN = {
 
 def parse_config(name: str) -> dict:
     if name == "template":
-        return {"name": name, "provider": "template", "structured": False, "rag": False}
+        return {"name": name, "provider": "template", "structured": False, "rag": False,
+                "tiered": False}
     parts = name.split(":")
-    if len(parts) != 3 or parts[0] not in ("gemini", "ollama", "chain") \
-            or parts[1] not in ("structured", "raw") or parts[2] not in ("rag", "norag"):
-        sys.exit(f"Bad config {name!r}: use provider:structured|raw:rag|norag or template")
+    if len(parts) not in (3, 4) or parts[0] not in ("gemini", "ollama", "chain") \
+            or parts[1] not in ("structured", "raw") or parts[2] not in ("rag", "norag") \
+            or (len(parts) == 4 and parts[3] not in ("tiered", "basic")):
+        sys.exit(f"Bad config {name!r}: use provider:structured|raw:rag|norag[:tiered|basic] "
+                 f"or template")
     return {"name": name, "provider": parts[0], "structured": parts[1] == "structured",
-            "rag": parts[2] == "rag"}
+            "rag": parts[2] == "rag", "tiered": len(parts) == 3 or parts[3] == "tiered"}
+
+def strip_type_guards(rule_text: str) -> str:
+    """The rule without its file-type checks, to test whether the strings
+    part matches a text artifact (a PE rule can't match a text report)."""
+    from intel.filetype import TYPE_GUARDS
+    for guard in sorted((g for g in TYPE_GUARDS.values() if g), key=len, reverse=True):
+        rule_text = rule_text.replace(f"{guard} and ", "")
+    return rule_text
 
 def read_text_files(folder: str) -> dict[str, bytes]:
     files = {}
@@ -104,11 +116,28 @@ async def run_one(artifact: str, data: bytes, config: dict, use_nlp: bool) -> di
         providers = ("gemini", "ollama") if config["provider"] == "chain" else (config["provider"],)
         rule_text, generated_by, info = await main.generate_yara_rule(
             artifact, indicators, text, providers=providers,
-            structured=config["structured"], rag=config["rag"])
+            structured=config["structured"], rag=config["rag"], tiered=config["tiered"])
     latency = time.time() - started
     compiled, message = main.validate_yara(rule_text)
     metrics = info.get("metrics") or {}
-    return {"rule_text": rule_text, "generated_by": generated_by, "compiled": compiled,
+    strength = {}
+    if compiled:
+        # the same strength analysis the app stores (threat intel from the cache)
+        family = info.get("target_family") or {}
+        intel = await main.analyze_rule(rule_text, artifact_text=text,
+                                        target_family=family.get("name"),
+                                        ti_config=main.TI_CONFIG, ti_mode="cache",
+                                        corpus=main.BENIGN, benign_scan=False)
+        tiers = [s["tier"] for s in intel["strings"]]
+        strength = {"target_family": family.get("name") or "",
+                    "target_type": intel["target_type"], "confidence": intel["confidence"],
+                    "fp_risk": intel["fp_risk"], "n_strong": tiers.count("strong"),
+                    "n_medium": tiers.count("medium"), "n_weak": tiers.count("weak"),
+                    "mitre_techniques": " ".join(t["id"] for t in intel["mitre"]),
+                    "ti_verified": sum(1 for s in intel["strings"]
+                                       if (s.get("ti") or {}).get("verdict") == "verified_family"),
+                    "tightened": bool(info.get("tightening"))}
+    return {**strength, "rule_text": rule_text, "generated_by": generated_by, "compiled": compiled,
             "compile_error": "" if compiled else message, "repaired": bool(info.get("repaired")),
             "latency_s": round(latency, 2), "n_indicators": len(indicators),
             "n_strings": metrics.get("n_strings"), "n_dropped": metrics.get("n_dropped", ""),
@@ -124,7 +153,9 @@ def scan(rule_text: str, files: dict[str, bytes]) -> list[str]:
 
 COLUMNS = ["artifact", "config", "generated_by", "compiled", "repaired", "latency_s",
            "n_indicators", "n_strings", "n_dropped", "strings_grounded_ratio",
-           "condition_type", "n_required", "rag_sources", "self_match",
+           "condition_type", "n_required", "rag_sources", "target_family", "target_type",
+           "confidence", "fp_risk", "n_strong", "n_medium", "n_weak", "mitre_techniques",
+           "ti_verified", "tightened", "self_match", "core_match",
            "false_positive_hits", "false_positive_files", "detection_hit", "compile_error"]
 
 async def evaluate(artifacts: dict[str, bytes], benign: dict[str, bytes],
@@ -142,17 +173,21 @@ async def evaluate(artifacts: dict[str, bytes], benign: dict[str, bytes],
             if r["compiled"]:
                 fps = scan(r["rule_text"], benign)
                 row.update(self_match=bool(scan(r["rule_text"], {artifact: data})),
+                           core_match=bool(scan(strip_type_guards(r["rule_text"]),
+                                                {artifact: data})),
                            false_positive_hits=len(fps), false_positive_files="; ".join(fps),
                            detection_hit=(bool(scan(r["rule_text"], own_samples))
                                           if own_samples else ""))
             else:
-                row.update(self_match=False, false_positive_hits="", false_positive_files="",
+                row.update(self_match=False, core_match=False, false_positive_hits="",
+                           false_positive_files="",
                            detection_hit="" if not own_samples else False)
             rule_file = f"{stem}__{config['name'].replace(':', '_')}.yar"
             with open(os.path.join(out_dir, "rules", rule_file), "w", encoding="utf-8") as f:
                 f.write(r["rule_text"] + "\n")
             print(f"       -> {row['generated_by']}, compiled={row['compiled']}, "
-                  f"n_required={row['n_required']}, FP={row['false_positive_hits']}, "
+                  f"type={row.get('target_type')}, confidence={row.get('confidence')}, "
+                  f"fp_risk={row.get('fp_risk')}, FP={row['false_positive_hits']}, "
                   f"{row['latency_s']}s", flush=True)
             rows.append(row)
     return rows
@@ -167,9 +202,11 @@ def _avg(values, digits=2) -> str:
 
 def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples: bool) -> str:
     lines = ["| Config | Runs | Model answered | Compiled | Repaired | Avg latency (s) | "
-             "Avg strings | Grounded strings | Needs >=2 strings | Self-match | "
+             "Avg strings | Grounded strings | Needs >=2 strings | Strong / med / weak (avg) | "
+             "High confidence | FP risk low | Self-match | Strings match | "
              f"False positives (of {n_benign} benign) |" + (" Detection |" if has_samples else ""),
-             "|---|---|---|---|---|---|---|---|---|---|---|" + ("---|" if has_samples else "")]
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|" +
+             ("---|" if has_samples else "")]
     for config in configs:
         rs = [r for r in rows if r["config"] == config["name"]]
         if not rs:
@@ -182,7 +219,13 @@ def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples:
                 f"{_avg([r['latency_s'] for r in rs], 1)} | {_avg([r['n_strings'] for r in rs], 1)} | "
                 f"{_avg([r['strings_grounded_ratio'] for r in rs])} | "
                 f"{_pct([(r['n_required'] or 0) >= 2 for r in rs])} | "
+                f"{_avg([r.get('n_strong') for r in rs], 1)} / "
+                f"{_avg([r.get('n_medium') for r in rs], 1)} / "
+                f"{_avg([r.get('n_weak') for r in rs], 1)} | "
+                f"{_pct([r.get('confidence') == 'high' for r in rs])} | "
+                f"{_pct([r.get('fp_risk') == 'low' for r in rs])} | "
                 f"{_pct([r['self_match'] for r in rs])} | "
+                f"{_pct([r.get('core_match') for r in rs])} | "
                 f"{_avg(fp_runs)} avg, {sum(1 for v in fp_runs if v)} rule(s) with any |")
         if has_samples:
             line += f" {_pct([r['detection_hit'] for r in rs])} |"
@@ -195,7 +238,14 @@ def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples:
         "the artifact or its extracted indicators.",
         "- **Needs >=2 strings**: share of rules whose condition can't fire on a single string "
         "(`n_required` >= 2; computed by analysing the condition).",
-        "- **Self-match**: the rule matches the artifact it was generated from.",
+        "- **Strong / med / weak**: average number of strings per strength tier (strong: "
+        "verified or distinctive and absent from clean files; weak: API names, common "
+        "commands, generic text).",
+        "- **High confidence / FP risk low**: share of rules with at least one strong string, "
+        "and rated low false-positive risk (see the Strength panel).",
+        "- **Self-match**: the whole rule matches the artifact it was generated from. A rule "
+        "for a Windows/Linux binary has a file-type check, so it can't match a text report: "
+        "**Strings match** tests the same rule without the file-type check.",
         "- **False positives**: matches on the clean files; lower is better.",
     ]
     return "\n".join(lines + notes) + "\n"

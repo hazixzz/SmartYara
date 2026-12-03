@@ -57,6 +57,8 @@
     {"pattern": "bcdedit(\\.exe)?\\s.*recoveryenabled", "id": "T1490", "name": "Inhibit System Recovery"},
     {"pattern": "bcdedit(\\.exe)?\\s.*bootstatuspolicy", "id": "T1490", "name": "Inhibit System Recovery"},
     {"pattern": "wmic(\\.exe)?\\s+shadowcopy\\s+delete", "id": "T1490", "name": "Inhibit System Recovery"},
+    {"pattern": "\\bdelete\\s+shadows\\b|\\bshadowcopy\\s+delete\\b", "id": "T1490", "name": "Inhibit System Recovery"},
+    {"pattern": "\\bbootstatuspolicy\\s+ignoreallfailures\\b|\\brecoveryenabled\\s+no\\b", "id": "T1490", "name": "Inhibit System Recovery"},
     {"pattern": "\\\\Control Panel\\\\Desktop\\\\Wallpaper", "id": "T1491.001", "name": "Defacement: Internal Defacement"},
     {"pattern": "\\bschtasks(\\.exe)?\\b", "id": "T1053.005", "name": "Scheduled Task/Job: Scheduled Task"},
     {"pattern": "\\bpowershell(\\.exe)?\\b", "id": "T1059.001", "name": "Command and Scripting Interpreter: PowerShell"},
