@@ -116,8 +116,8 @@ RAG_EXAMPLE_CHARS = 1200   # each reference rule is cut to this length in the pr
 STRING_TIERS    = os.getenv("STRING_TIERS", "true").lower() in ("1", "true", "yes")
 # seconds an upload waits for threat intel; slower lookups finish in the background
 TI_SYNC_BUDGET  = float(os.getenv("TI_SYNC_BUDGET", "10"))
-BENIGN_DIR      = os.getenv("BENIGN_DIR", os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "benign_corpus"))
+BENIGN_DIR      = os.getenv("BENIGN_DIR") or os.path.join(   # empty -> the default folder
+    os.path.dirname(os.path.abspath(__file__)), "benign_corpus")
 # strings found in at least this share of clean files are dropped
 BENIGN_DROP_THRESHOLD = float(os.getenv("BENIGN_DROP_THRESHOLD", "0.05"))
 INTEL_REFRESH_RATE_LIMIT = os.getenv("INTEL_REFRESH_RATE_LIMIT", "5/minute")   # per user

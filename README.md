@@ -323,6 +323,113 @@ python eval/run_eval.py --artifacts path\to\artifacts --benign path\to\clean_fil
   false_positive_hits, detection_hit.
 - Indicators come from the regex extractor by default (deterministic); add
   `--use-nlp` to use Google NLP as the app does.
+- A 4th part `tiered` (default) or `basic` picks the Phase 2C or Phase 2B
+  builder, e.g. `gemini:structured:rag:basic`. Phase 2C columns: target_family,
+  target_type, confidence, fp_risk, n_strong / n_medium / n_weak,
+  mitre_techniques, ti_verified, tightened and core_match (the strings match
+  the artifact with the file-type check removed, since text samples are not
+  PE files).
+
+---
+
+## Rule strength (Phase 2C)
+
+Every generated rule is now checked string by string, and the condition is
+built from how strong each string is.
+
+**1. What kind of string is it?** Each string is classified as `hash`,
+`domain`, `ip`, `url`, `email`, `file_name`, `file_path`, `registry_key`,
+`mutex`, `ransom_note_text`, `command_line`, `api_name` or `generic_text`
+(`backend/intel/classify.py`).
+
+**2. Threat intelligence (TI).** IOCs (hashes, domains, IPs, URLs, file
+names, mutexes) are looked up in **ThreatFox, URLhaus, MalwareBazaar**
+(abuse.ch, `ABUSECH_AUTH_KEY`), **AlienVault OTX** (`OTX_API_KEY`) and
+**VirusTotal** (`VT_API_KEY`, off unless `VT_ENABLED=true`; at most 4
+requests a minute for the free tier). Each string gets a verdict with the
+source and a link:
+
+| Verdict | Meaning |
+|---------|---------|
+| `verified_family` | A provider lists it for the rule's target family |
+| `verified_other_family` | Known malicious, but for another family (warning) |
+| `malicious_unattributed` | Known malicious, no family given |
+| `unknown` | No provider knows it (or no key / timeout) |
+| `not_applicable` | Not an IOC (API names, text, commands) |
+
+- Results are cached in the `ti_cache` table for `TI_CACHE_TTL_HOURS` (24).
+- Uploads never wait long: lookups get `TI_SYNC_BUDGET` seconds (10); the rest
+  finish in the background and Rule Review shows "threat-intel lookups still
+  running". **Refresh threat intel** asks again (rate limited, audited).
+- **Privacy:** only the indicator values (e.g. a domain or a hash) are sent
+  to these services, never the uploaded file or its text. Lookups can reveal
+  to the provider that you are investigating that indicator. `TI_ENABLED=false`
+  turns all lookups off.
+- **Target family** comes from the model (`target_family`), the RAG rules it
+  was based on, and TI. If they disagree, Rule Review shows a warning.
+
+**3. Benign corpus (false positives).** `python eval/make_benign_corpus.py`
+copies about 300 clean Windows files (System32 executables, DLLs and text
+files, each up to 20 MB) into `backend/benign_corpus/` with a SHA-256
+`manifest.json`. The folder is git-ignored; never commit it. Every string is
+counted against it (cached in `benign_cache`), and each finished rule is
+scanned against it.
+
+**4. Tiers.** Each string becomes `strong`, `medium` or `weak`:
+
+- **strong**: TI-verified for the family, mutexes, long ransom-note text,
+  distinctive file names and paths; found in no clean file.
+- **medium**: domains, IPs, URLs, hashes, registry keys, or a strong string
+  found in exactly one clean file.
+- **weak**: API names, command lines, generic text, common file names, or
+  anything found in 2 or more clean files.
+- Strings in at least `BENIGN_DROP_THRESHOLD` (5%) of clean files are dropped.
+
+Strings are named by tier (`$s_strong_1`, `$s_med_1`, `$s_weak_1`) and the
+condition needs **at least 1 strong string (or 2 medium) AND N strings in
+total**; weak strings can only add to the count, never fire the rule alone.
+With no strong or medium string the rule is marked **low confidence**. Every
+rule gets an **FP risk** (low / medium / high) with the reason, in its meta and
+in the API. `STRING_TIERS=false` goes back to the Phase 2B builder.
+
+**5. File-type targeting.** The rule's target is detected from its strings:
+
+| Target | Condition guard |
+|--------|-----------------|
+| Windows PE | `uint16(0) == 0x5A4D and uint32(uint32(0x3C)) == 0x00004550 and filesize < 20MB` |
+| Linux ELF | `uint32(0) == 0x464C457F and filesize < 20MB` |
+| script / ransom note / document | file size only (`< 1MB` / `< 200KB` / `< 20MB`) |
+| memory / unknown | none |
+
+When an artifact has both binary strings and ransom-note text, SmartYARA
+writes **two rules in the same `.yar`**: the main rule (PE) and
+`<name>_RansomNote` (size only). They are kept in one rule text so that
+versions, editing, approval and export keep working as before.
+
+**6. Benign scan and one tightening.** After generation the rule is scanned
+against the corpus. If it matches clean files, SmartYARA tightens it once:
+it drops the strings that matched, or if that is not possible, requires more
+strings. The result (before and after) is stored and shown.
+`validation/sample_scan.py` can also scan a folder of known samples
+(`manifest.json` lists each file's family) and report recall for the target
+family.
+
+**7. Evidence-based ATT&CK.** Techniques come only from the rule's own
+strings (`rag/attack_map.json`), each with the string that proves it. IDs are
+checked against the official MITRE ATT&CK STIX data (unknown, revoked or
+deprecated IDs are dropped). If the family is a known ATT&CK software entry
+(e.g. LockBit 2.0 = S1199), techniques the family is known for are marked
+"also listed by ATT&CK for this family", but never added without evidence.
+Download or update the data (about 50 MB, git-ignored) from `backend/`:
+
+```powershell
+python intel/update_attack.py
+```
+
+**Rule Review** has a **Strength** panel: FP risk, confidence, target type and
+family, benign-scan result, every string with its kind, tier, TI verdict
+(with links) and clean-file hits, and the ATT&CK techniques with evidence.
+Editing or restoring a rule re-runs the analysis (TI from the cache only).
 
 ---
 
@@ -344,6 +451,8 @@ All endpoints except register/login need `Authorization: Bearer <token>`.
 | GET | `/rules/{rule_id}/versions` | List a rule's versions, newest first |
 | GET | `/rules/{rule_id}/versions/{version}` | One version's full text |
 | POST | `/rules/{rule_id}/versions/{version}/restore` | Copy an old version into a new version |
+| GET | `/rules/{rule_id}/intel` | Strength analysis: strings with kind, tier, TI verdict and clean-file hits; target family and type; confidence; FP risk; benign scan; ATT&CK with evidence |
+| POST | `/rules/{rule_id}/intel/refresh` | Ask the TI providers again, bypassing the cache (rate limited, audited) |
 | POST | `/rules/{rule_id}/approve` | Approve with the completed checklist |
 | GET | `/rules/{rule_id}/export` | Download an approved rule as `.yar` |
 | GET | `/dashboard/stats` | Counts of artifacts, rules, approved/draft rules, indicators |
@@ -381,6 +490,15 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `RAG_OVERLAP_WEIGHT` | `0.3` | Weight of keyword overlap in the hybrid score (the rest is cosine) |
 | `CONDITION_MAX_REQUIRED_RATIO` | `0.6` | With 5+ strings, a condition needing 80%+ of them is relaxed to this share |
 | `RAG_KB_PATH` / `RAG_EMBED_MODEL` | `backend/rag/kb.sqlite` / `nomic-embed-text` | Knowledge base file and Ollama embedding model |
+| `STRING_TIERS` | `true` | Phase 2C tiered builder; `false` = Phase 2B builder |
+| `TI_ENABLED` | `true` | Threat-intel lookups on or off |
+| `ABUSECH_AUTH_KEY` | – | abuse.ch key (ThreatFox, URLhaus, MalwareBazaar); free at https://auth.abuse.ch/ |
+| `OTX_API_KEY` | – | AlienVault OTX key |
+| `VT_API_KEY` / `VT_ENABLED` | – / `false` | VirusTotal key; used only when enabled (4 requests/minute) |
+| `TI_TIMEOUT` / `TI_SYNC_BUDGET` / `TI_CACHE_TTL_HOURS` | `8` / `10` / `24` | Seconds per request / seconds an upload waits for TI / hours a result is cached |
+| `INTEL_REFRESH_RATE_LIMIT` | `5/minute` | Per user, for **Refresh threat intel** |
+| `BENIGN_DIR` | `backend/benign_corpus` | Clean-file corpus; if missing, the benign checks are skipped |
+| `BENIGN_DROP_THRESHOLD` | `0.05` | Drop strings found in at least this share of clean files |
 | `GCP_NLP_API_KEY` | – | Google NLP; without it indicators come from regex |
 | `MAX_UPLOAD_MB` | `5` | Largest accepted upload |
 | `ALLOWED_EXTENSIONS` | `txt,log,json,csv,xml,md` | Accepted upload types (keep the frontend picker in sync) |
@@ -402,10 +520,13 @@ python test_phase1.py
 python test_phase2a.py
 python test_phase2b.py
 python test_fixes_2b.py
+python test_phase2c.py
 ```
 
 `test_phase2b.py` uses a fake Ollama and a tiny fake knowledge base, so it
-needs neither Ollama nor `rag/kb.sqlite`.
+needs neither Ollama nor `rag/kb.sqlite`. `test_phase2c.py` uses mocked
+threat-intel answers, a fake ATT&CK bundle and a tiny clean-file folder, so
+it needs no keys, network, STIX download or benign corpus.
 
 They also run under `pytest` if you install it (`python -m pytest`). For the frontend:
 
