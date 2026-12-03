@@ -21,6 +21,9 @@ os.environ.update({
     "REGISTER_RATE_LIMIT": "1000/minute",
     "UPLOAD_RATE_LIMIT": "1000/minute",
     "RAG_ENABLED": "false",     # never depend on a local Ollama/KB
+    # Phase 2C: no real benign corpus or threat-intel calls in these tests
+    "BENIGN_DIR": os.path.join(TMP, "no_benign_corpus"),
+    "TI_ENABLED": "false",
 })
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.chdir(TMP)

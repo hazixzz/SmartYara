@@ -16,6 +16,9 @@ os.environ.update({
     "UPLOAD_ENCRYPTION_KEY": Fernet.generate_key().decode(),
     "ADMIN_PASSWORD": "",
     "RAG_ENABLED": "false",
+    # Phase 2C: no real benign corpus or threat-intel calls in these tests
+    "BENIGN_DIR": os.path.join(TMP, "no_benign_corpus"),
+    "TI_ENABLED": "false",
     "STRUCTURED_OUTPUT": "true",
     "LOGIN_RATE_LIMIT": "1000/minute",
     "REGISTER_RATE_LIMIT": "1000/minute",

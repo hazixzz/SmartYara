@@ -11,8 +11,14 @@ from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from typing import NamedTuple
+from fastapi import BackgroundTasks
 import rule_builder
 from rag import kb as rag_kb
+from intel import attack as attack_intel
+from intel.analyze import analyze_rule, resolve_family
+from intel.classify import TI_KINDS, classify_string
+from intel.ti import TI_CACHE_SCHEMA, TIConfig, lookup_strings, providers_status
+from validation.benign_scan import BENIGN_CACHE_SCHEMA, BenignCorpus
 import sqlite3, os, hashlib, jwt, shutil, httpx, json, re, bcrypt, asyncio, time, uuid
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
@@ -106,6 +112,16 @@ RAG_EMBED_MODEL = os.getenv("RAG_EMBED_MODEL", rag_kb.EMBED_MODEL)
 RAG_OVERLAP_WEIGHT = float(os.getenv("RAG_OVERLAP_WEIGHT", "0.3"))
 RAG_EXAMPLE_CHARS = 1200   # each reference rule is cut to this length in the prompt
 
+# Phase 2C: string tiers, threat intel, benign corpus
+STRING_TIERS    = os.getenv("STRING_TIERS", "true").lower() in ("1", "true", "yes")
+# seconds an upload waits for threat intel; slower lookups finish in the background
+TI_SYNC_BUDGET  = float(os.getenv("TI_SYNC_BUDGET", "10"))
+BENIGN_DIR      = os.getenv("BENIGN_DIR", os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "benign_corpus"))
+# strings found in at least this share of clean files are dropped
+BENIGN_DROP_THRESHOLD = float(os.getenv("BENIGN_DROP_THRESHOLD", "0.05"))
+INTEL_REFRESH_RATE_LIMIT = os.getenv("INTEL_REFRESH_RATE_LIMIT", "5/minute")   # per user
+
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "uploads")
 DB_PATH    = os.getenv("DB_PATH", "smartyara.db")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -113,6 +129,19 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 # Uploaded files are stored encrypted (misuse case: exfiltrating artifacts)
 FERNET = Fernet(os.environ["UPLOAD_ENCRYPTION_KEY"])
 ENCRYPTED_SUFFIX = ".enc"
+
+# Threat intel and the benign corpus (Phase 2C); both cache in the app DB
+TI_CONFIG = TIConfig(
+    enabled=os.getenv("TI_ENABLED", "true").lower() in ("1", "true", "yes"),
+    abusech_key=os.getenv("ABUSECH_AUTH_KEY", ""),
+    otx_key=os.getenv("OTX_API_KEY", ""),
+    vt_key=os.getenv("VT_API_KEY", ""),
+    vt_enabled=os.getenv("VT_ENABLED", "false").lower() in ("1", "true", "yes"),
+    timeout=float(os.getenv("TI_TIMEOUT", "8")),
+    cache_ttl_hours=float(os.getenv("TI_CACHE_TTL_HOURS", "24")),
+    db_path=DB_PATH,
+)
+BENIGN = BenignCorpus(BENIGN_DIR, DB_PATH)
 
 # Upload checks (misuse case: uploading a malicious file)
 ALLOWED_EXTENSIONS = [e.strip().lower().lstrip(".") for e in
@@ -182,7 +211,19 @@ YARA_RULE_MIGRATIONS = {
     "current_version": "INTEGER DEFAULT 1",
     "rationale":       "TEXT",                   # the model's "why this rule"
     "rag_sources":     "TEXT",                   # JSON: similar KB rules used as examples
-    "attack_techniques": "TEXT",                 # JSON: ATT&CK hints from APIs/strings
+    "attack_techniques": "TEXT",                 # JSON: evidence-based ATT&CK mapping
+    # Phase 2C: strength analysis (recomputed after edits and intel refreshes)
+    "target_family":   "TEXT",
+    "target_family_evidence": "TEXT",            # JSON: [{source, family, detail}]
+    "target_type":     "TEXT",                   # windows_pe, linux_elf, ransom_note, ...
+    "target_type_reason": "TEXT",
+    "confidence":      "TEXT",                   # high | medium | low
+    "fp_risk":         "TEXT",                   # low | medium | high
+    "fp_risk_reason":  "TEXT",
+    "string_intel":    "TEXT",                   # JSON: per string kind/tier/TI/benign hits
+    "benign_scan":     "TEXT",                   # JSON: scan result (+ tightening)
+    "intel_status":    "TEXT",                   # complete | ti_pending
+    "intel_updated_at": "TEXT",
 }
 
 # Columns added to users for roles, disabling and account lockout
@@ -200,7 +241,7 @@ ARTIFACT_MIGRATIONS = {
 }
 COLUMN_MIGRATIONS = {"users": USER_MIGRATIONS, "yara_rules": YARA_RULE_MIGRATIONS,
                      "artifacts": ARTIFACT_MIGRATIONS}
-NEWER_TABLES = {"rule_versions", "audit_logs"}
+NEWER_TABLES = {"rule_versions", "audit_logs", "ti_cache", "benign_cache"}
 
 def _backup_before_migration(conn):
     """Copy the DB file once before changing an existing schema."""
@@ -308,6 +349,8 @@ def init_db():
             BEFORE DELETE ON audit_logs
             BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
     """)
+    # caches for threat-intel lookups and benign-corpus string counts
+    conn.executescript(TI_CACHE_SCHEMA + BENIGN_CACHE_SCHEMA)
     # Migrate databases created before these columns existed
     for table, migrations in COLUMN_MIGRATIONS.items():
         cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
@@ -807,17 +850,20 @@ PROVIDERS = ("gemini", "ollama")
 async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: str, *,
                              providers: Optional[tuple] = None,
                              structured: Optional[bool] = None,
-                             rag: Optional[bool] = None) -> GenerationResult:
+                             rag: Optional[bool] = None,
+                             tiered: Optional[bool] = None) -> GenerationResult:
     """Tries each model in turn and falls back to a template. The keyword
     arguments override the .env settings for one call (used by the evaluation)."""
     structured = STRUCTURED_OUTPUT if structured is None else structured
     rag = RAG_ENABLED if rag is None else rag
+    tiered = STRING_TIERS if tiered is None else tiered
     providers = providers or PROVIDERS
     date = datetime.now().strftime("%Y-%m-%d")
     techniques = rag_kb.match_attack(indicators, raw_text)
     technique_ids = [t["id"] for t in techniques]
-    info = {"structured": structured, "repaired": False, "rationale": None,
-            "rag_sources": [], "attack_techniques": techniques, "notes": []}
+    info = {"structured": structured, "tiered": tiered, "repaired": False, "rationale": None,
+            "rag_sources": [], "attack_techniques": techniques, "notes": [],
+            "target_family": None, "tightening": None}
 
     examples = []
     if rag:
@@ -830,6 +876,7 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
         elif not examples:
             print(f"[rag] no knowledge-base rule scored >= {RAG_MIN_SCORE}; none used")
         info["rag_sources"] = [{"name": e["name"], "repository": e["repository"],
+                                "family": e.get("family"),
                                 "score": e["score"], "cosine": e.get("cosine"),
                                 "overlap": e.get("overlap"),
                                 "shared_terms": e.get("shared_terms", [])[:8]}
@@ -876,8 +923,9 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
             return GenerationResult(rule_text, f"{provider}:{model}", info)
 
         generated_by = f"{provider}:{model}"
-        built, problem = _accept_structured(text, filename, indicators, raw_text, date,
-                                            technique_ids, generated_by)
+        accept_args = dict(tiered=tiered, rag_sources=info["rag_sources"])
+        built, problem = await _accept_structured(text, filename, indicators, raw_text, date,
+                                                  technique_ids, generated_by, **accept_args)
         if problem:
             # one repair attempt: tell the same model what was wrong
             print(f"[{provider}] {model}: {problem}; asking for one repair")
@@ -885,8 +933,9 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
             if text is None:
                 print(f"[{provider}] {model}: repair failed: {error}")
                 continue
-            built, problem = _accept_structured(text, filename, indicators, raw_text, date,
-                                                technique_ids, generated_by)
+            built, problem = await _accept_structured(text, filename, indicators, raw_text,
+                                                      date, technique_ids, generated_by,
+                                                      **accept_args)
             if problem:
                 print(f"[{provider}] {model}: repair still unusable: {problem}")
                 continue
@@ -894,8 +943,12 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
         if built["notes"]:
             print(f"[{provider}] {model}: builder: " + "; ".join(built["notes"]))
         info.update(rationale=built["rationale"], notes=built["notes"],
-                    metrics={k: built[k] for k in ("n_strings", "n_dropped", "grounded_ratio",
-                                                   "condition_type", "n_required", "relaxed")})
+                    metrics={k: built.get(k) for k in ("n_strings", "n_dropped",
+                                                       "grounded_ratio", "condition_type",
+                                                       "n_required", "relaxed")})
+        if tiered:
+            info.update(target_family=built["family"], tightening=built["tightening"],
+                        attack_techniques=built["mitre"])
         return GenerationResult(built["rule_text"], generated_by, info)
 
     print("[generate] no LLM produced a valid rule, using template")
@@ -916,20 +969,88 @@ def _accept_raw_rule(text: str) -> tuple[str, Optional[str]]:
     ok, msg = validate_yara(text)
     return text, None if ok else f"rule did not compile: {msg}"
 
-def _accept_structured(text: str, filename: str, indicators: list[dict], raw_text: str,
-                       date: str, technique_ids: list[str],
-                       generated_by: str = "") -> tuple[Optional[dict], Optional[str]]:
-    """Structured path: JSON -> built rule that compiles, or (None, problem)."""
+async def _accept_structured(text: str, filename: str, indicators: list[dict], raw_text: str,
+                             date: str, technique_ids: list[str], generated_by: str = "",
+                             tiered: bool = False,
+                             rag_sources: Optional[list] = None) -> tuple[Optional[dict], Optional[str]]:
+    """Structured path: JSON -> built rule that compiles, or (None, problem).
+    Tiered (Phase 2C): threat intel and the benign corpus rate every string,
+    the condition is built from the tiers, and the rule is scanned against the
+    clean files with one automatic tightening if it matches any."""
     try:
         spec = rule_builder.parse_rule_json(text)
-        built = rule_builder.build_rule(
-            spec, indicators, raw_text, fallback_name=filename, date=date,
-            attack_techniques=technique_ids, generated_by=generated_by)
     except rule_builder.BuildError as e:
         return None, str(e)
-    ok, msg = validate_yara(built["rule_text"])
-    if not ok:
-        return None, f"the rule did not compile: {msg}"
+    if not tiered:
+        try:
+            built = rule_builder.build_rule(
+                spec, indicators, raw_text, fallback_name=filename, date=date,
+                attack_techniques=technique_ids, generated_by=generated_by)
+        except rule_builder.BuildError as e:
+            return None, str(e)
+        ok, msg = validate_yara(built["rule_text"])
+        return (built, None) if ok else (None, f"the rule did not compile: {msg}")
+
+    # threat intel for the IOC-like strings, within the upload's time budget
+    values = [str(s.get("value", "")) for s in spec.get("strings") or [] if isinstance(s, dict)]
+    values += [v.replace("\\\\", "\\") for v in values if "\\\\" in v]
+    kinds = {v: classify_string(v) for v in values}
+    llm_family = str(spec.get("target_family") or "").strip() or None
+    verdicts = await lookup_strings([v for v in values if kinds[v] in TI_KINDS], TI_CONFIG,
+                                    target_family=llm_family, kinds=kinds,
+                                    budget=TI_SYNC_BUDGET)
+    family = resolve_family(llm_family, rag_sources, verdicts)
+    if family["name"] and family["name"] != llm_family:
+        # verdicts are relative to the family, so redo them (from the cache)
+        verdicts = await lookup_strings(list(verdicts), TI_CONFIG, target_family=family["name"],
+                                        kinds=kinds, budget=1)
+    if family["conflict"]:
+        print(f"[intel] family: {family['conflict']}")
+
+    def assess(strings):
+        hits = BENIGN.string_hits([s["value"] for s in strings])
+        return [{"kind": classify_string(s["value"]) if s["string_type"] == "text"
+                 else "generic_text",
+                 "ti": verdicts.get(s["value"]), "benign_hits": hits.get(s["value"], 0),
+                 "files": len(BENIGN.files)} for s in strings]
+
+    def map_mitre(strings, fam):
+        return attack_intel.mitre_mapping(strings, family=fam)
+
+    def build(**extra):
+        built = rule_builder.build_rule(
+            spec, indicators, raw_text, fallback_name=filename, date=date,
+            generated_by=generated_by, policy="tiered", assess=assess, map_mitre=map_mitre,
+            benign_drop_ratio=BENIGN_DROP_THRESHOLD, target_family=family["name"], **extra)
+        ok, msg = validate_yara(built["rule_text"])
+        if not ok:
+            raise rule_builder.BuildError(f"the rule did not compile: {msg}")
+        return built
+
+    try:
+        built = build()
+    except rule_builder.BuildError as e:
+        return None, str(e)
+    first_scan = BENIGN.scan_rule(built["rule_text"])
+    tightening = None
+    if first_scan["hits"]:
+        # one automatic tightening: drop the strings that matched clean files,
+        # or (if that leaves too few) demand more strong/total strings
+        offending = sorted({sid for h in first_scan["hits"] for sid in h["strings"]})
+        values_hit = [s["value"] for s in built["strings"] if f"${s['id']}" in offending]
+        try:
+            tighter, how = build(exclude_values=values_hit), \
+                f"removed {len(values_hit)} string(s) that matched clean files"
+        except rule_builder.BuildError:
+            tighter, how = build(require_more=True), "raised the number of strings required"
+        second_scan = BENIGN.scan_rule(tighter["rule_text"])
+        tightening = {"action": how, "first_scan_hits": first_scan["hits"],
+                      "after_hits": second_scan["hits"]}
+        print(f"[benign] rule matched {len(first_scan['hits'])} clean file(s); {how}; "
+              f"now {len(second_scan['hits'])}")
+        built = tighter
+    built["family"] = family
+    built["tightening"] = tightening
     return built, None
 
 def _repair_request(problem: str) -> str:
@@ -998,6 +1119,10 @@ excerpt (first 1500 characters):
    threat_level: low, medium or high. description: one sentence.
 4. rationale: 1 to 3 sentences on why these strings and this condition identify this
    artifact.
+5. target_family: the malware family if the artifact names or clearly shows it
+   (e.g. "LockBit 2.0"); otherwise an empty string. Prefer distinctive strings
+   (mutexes, ransom-note sentences, unusual file names, C2 domains) over API names
+   and common commands such as vssadmin or cmd.exe, which also appear in clean software.
 """
     return SYSTEM_PROMPT, f"""Generate a valid YARA rule for the malware artifact below.
 
@@ -1217,9 +1342,90 @@ async def read_checked_upload(file: UploadFile) -> tuple[bytes, str]:
                             detail="File looks binary; only text files are accepted")
     return content, ext
 
+# ── Rule intel: strength analysis stored with the rule (Phase 2C) ────────────
+async def compute_intel(rule_text: str, *, artifact_text: str, family: Optional[dict] = None,
+                        rag_sources: Optional[list] = None, ti_mode: str = "network",
+                        ti_budget: Optional[float] = None) -> dict:
+    """analyze_rule() for a rule, deciding the target family first if it isn't
+    known (from threat-intel hits and RAG)."""
+    family = family or resolve_family(None, rag_sources, None)
+    intel = await analyze_rule(rule_text, artifact_text=artifact_text,
+                               target_family=family.get("name"),
+                               family_evidence=family.get("evidence"), ti_config=TI_CONFIG,
+                               ti_mode=ti_mode, ti_budget=ti_budget, corpus=BENIGN)
+    if not family.get("name"):
+        verdicts = {s["value"]: s["ti"] for s in intel["strings"] if s.get("ti")}
+        found = resolve_family(None, rag_sources, verdicts)
+        if found.get("name"):
+            # verdicts and the ATT&CK profile depend on the family: redo from the cache
+            family = found
+            intel = await analyze_rule(rule_text, artifact_text=artifact_text,
+                                       target_family=family["name"],
+                                       family_evidence=family["evidence"], ti_config=TI_CONFIG,
+                                       ti_mode="cache", corpus=BENIGN)
+    intel["target_family"]["conflict"] = family.get("conflict")
+    return intel
+
+def store_intel(conn, rule_id: int, intel: dict, tightening: Optional[dict] = None):
+    """Save an analysis on the rule (the caller commits). A generation-time
+    tightening record is kept when the intel is refreshed later."""
+    if tightening is None:
+        old = conn.execute("SELECT benign_scan FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
+        try:
+            tightening = (json.loads(old[0]) if old and old[0] else {}).get("tightening")
+        except ValueError:
+            tightening = None
+    family = intel["target_family"]
+    conn.execute(
+        "UPDATE yara_rules SET target_family=?, target_family_evidence=?, target_type=?, "
+        "target_type_reason=?, confidence=?, fp_risk=?, fp_risk_reason=?, string_intel=?, "
+        "benign_scan=?, attack_techniques=?, intel_status=?, intel_updated_at=? WHERE id=?",
+        (family.get("name"), json.dumps({"evidence": family.get("evidence") or [],
+                                         "conflict": family.get("conflict")}),
+         intel["target_type"], intel["target_type_reason"], intel["confidence"],
+         intel["fp_risk"], intel["fp_risk_reason"],
+         json.dumps({"strings": intel["strings"], "blocks": intel["blocks"],
+                     "mitre_notes": intel["mitre_notes"],
+                     "family_software": intel["family_software"]}),
+         json.dumps({**intel["benign_scan"], "tightening": tightening}),
+         json.dumps(intel["mitre"]),
+         "ti_pending" if intel.get("ti_pending") else "complete", utc_now(), rule_id))
+
+def _rule_context(conn, rule_id: int) -> tuple:
+    """(rule row, artifact text) for re-analysing a rule."""
+    rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
+    art = conn.execute("SELECT filepath FROM artifacts WHERE id=?",
+                       (rule["artifact_id"],)).fetchone()
+    try:
+        text = read_artifact_bytes(art["filepath"]).decode("utf-8", "ignore") if art else ""
+    except (OSError, RuntimeError):
+        text = ""
+    return rule, text
+
+async def refresh_rule_intel(rule_id: int, ti_mode: str = "network") -> dict:
+    """Re-analyse a rule's current text and store it. Used after an edit
+    (cache only), by "refresh intel", and in the background after an upload
+    whose threat-intel lookups were still running."""
+    conn = get_db()
+    try:
+        rule, artifact_text = _rule_context(conn, rule_id)
+        stored = json.loads(rule["target_family_evidence"] or "{}")
+        family = {"name": rule["target_family"], "evidence": stored.get("evidence") or [],
+                  "conflict": stored.get("conflict")} if rule["target_family"] else None
+        intel = await compute_intel(rule["rule_text"], artifact_text=artifact_text,
+                                    family=family,
+                                    rag_sources=json.loads(rule["rag_sources"] or "[]"),
+                                    ti_mode=ti_mode, ti_budget=TI_CONFIG.timeout * 2)
+        store_intel(conn, rule_id, intel)
+        conn.commit()
+        return intel
+    finally:
+        conn.close()
+
 @app.post("/artifacts/upload")
 @limiter.limit(lambda: UPLOAD_RATE_LIMIT, key_func=user_rate_key)
-async def upload_artifact(request: Request, file: UploadFile = File(...),
+async def upload_artifact(request: Request, background: BackgroundTasks,
+                          file: UploadFile = File(...),
                           user=Depends(get_current_user)):
     display_name = clean_display_name(file.filename)
     try:
@@ -1282,12 +1488,24 @@ async def upload_artifact(request: Request, file: UploadFile = File(...),
     rule_id = cur.lastrowid
     _add_version(conn, rule_id, 1, rule_text, is_valid, validation_msg,
                  "generated", None, user["id"])
+    # strength analysis: tiers, threat intel (mostly cached by now), ATT&CK,
+    # file type, FP risk and the benign scan
+    intel = None
+    if is_valid:
+        intel = await compute_intel(rule_text, artifact_text=text,
+                                    family=info.get("target_family"), rag_sources=rag_sources,
+                                    ti_mode="network", ti_budget=TI_SYNC_BUDGET)
+        store_intel(conn, rule_id, intel, tightening=info.get("tightening"))
+        if intel.get("ti_pending"):
+            background.add_task(refresh_rule_intel, rule_id, "network")
     audit(conn, "upload", user=user, request=request, target=("artifact", artifact_id),
           details={"filename": display_name, "filehash": filehash, "rule_id": rule_id,
                    "generated_by": generated_by, "is_valid": is_valid,
                    "indicators": len(indicators), "structured": info.get("structured"),
                    "repaired": info.get("repaired"),
-                   "rag_sources": [s["name"] for s in rag_sources]})
+                   "rag_sources": [s["name"] for s in rag_sources],
+                   "fp_risk": intel["fp_risk"] if intel else None,
+                   "target_family": intel["target_family"]["name"] if intel else None})
     conn.commit()
     conn.close()
 
@@ -1305,10 +1523,16 @@ async def upload_artifact(request: Request, file: UploadFile = File(...),
         "generated_by": generated_by,
         "rationale":   rationale,
         "rag_sources": rag_sources,
-        "attack_techniques": techniques,
+        "attack_techniques": intel["mitre"] if intel else techniques,
         "repaired":    bool(info.get("repaired")),
         "injection_suspected": bool(injection_matches),
         "injection_matches":   injection_matches,
+        "target_family": intel["target_family"]["name"] if intel else None,
+        "target_type": intel["target_type"] if intel else None,
+        "confidence":  intel["confidence"] if intel else None,
+        "fp_risk":     intel["fp_risk"] if intel else None,
+        "intel_status": ("ti_pending" if intel and intel.get("ti_pending") else "complete")
+                        if intel else None,
     }
 
 RULE_STATUSES = ("draft", "approved")
@@ -1497,9 +1721,20 @@ def edit_rule(rule_id: int, req: RuleEditRequest, request: Request,
           details={"artifact_id": rule["artifact_id"], "version": version,
                    "change_note": note, "approval_revoked": _approval_revoked(rule)})
     conn.commit()
+    conn.close()
+    _reanalyse_after_change(rule_id)
+    conn = get_db()
     result = _rule_summary(conn, rule_id)
     conn.close()
     return {"message": f"Saved as version {version}", "rule": result}
+
+def _reanalyse_after_change(rule_id: int):
+    """After an edit or restore: tiers, ATT&CK and the benign scan are redone
+    for the new text; threat intel comes from the cache (no network)."""
+    try:
+        asyncio.run(refresh_rule_intel(rule_id, "cache"))
+    except Exception as e:   # the edit is saved either way
+        print(f"[intel] re-analysis of rule {rule_id} failed: {type(e).__name__}: {e}")
 
 @app.get("/rules/{rule_id}/versions")
 def list_versions(rule_id: int, user=Depends(get_current_user)):
@@ -1548,6 +1783,10 @@ def restore_version(rule_id: int, version: int, request: Request,
                    "new_version": new_version, "is_valid": is_valid,
                    "approval_revoked": _approval_revoked(rule)})
     conn.commit()
+    conn.close()
+    if is_valid:
+        _reanalyse_after_change(rule_id)
+    conn = get_db()
     result = _rule_summary(conn, rule_id)
     conn.close()
     return {"message": f"Version {version} restored as version {new_version}",
@@ -1586,6 +1825,58 @@ def approve_rule(rule_id: int, req: ApproveRequest, request: Request,
     result = _rule_summary(conn, rule_id)
     conn.close()
     return {"message": "Rule approved", "rule": result}
+
+def _intel_response(rule) -> dict:
+    """Everything the Strength panel shows, from the stored columns."""
+    def load(col, default):
+        try:
+            return json.loads(rule[col]) if rule[col] else default
+        except ValueError:
+            return default
+    family = load("target_family_evidence", {})
+    details = load("string_intel", {})
+    return {
+        "rule_id": rule["id"],
+        "status": rule["intel_status"] or "not_analysed",
+        "updated_at": rule["intel_updated_at"],
+        "target_family": {"name": rule["target_family"], "evidence": family.get("evidence", []),
+                          "conflict": family.get("conflict"),
+                          "attack_software": details.get("family_software")},
+        "target_type": rule["target_type"], "target_type_reason": rule["target_type_reason"],
+        "confidence": rule["confidence"],
+        "fp_risk": rule["fp_risk"], "fp_risk_reason": rule["fp_risk_reason"],
+        "strings": details.get("strings", []), "blocks": details.get("blocks", []),
+        "mitre": load("attack_techniques", []), "mitre_notes": details.get("mitre_notes", []),
+        "benign_scan": load("benign_scan", {}),
+        "ti_providers": providers_status(TI_CONFIG),
+        "benign_corpus": {"available": BENIGN.available, "files": len(BENIGN.files)},
+    }
+
+@app.get("/rules/{rule_id}/intel")
+def get_rule_intel(rule_id: int, user=Depends(get_current_user)):
+    conn = get_db()
+    rule = _owned_rule(conn, rule_id, user)
+    conn.close()
+    return _intel_response(rule)
+
+@app.post("/rules/{rule_id}/intel/refresh")
+@limiter.limit(lambda: INTEL_REFRESH_RATE_LIMIT, key_func=user_rate_key)
+async def refresh_intel(rule_id: int, request: Request, user=Depends(get_current_user)):
+    """Re-run the threat-intel lookups (ignoring the cache) and the whole
+    strength analysis for the rule's current text. The rule text is not changed."""
+    conn = get_db()
+    _owned_rule(conn, rule_id, user)
+    conn.close()
+    intel = await refresh_rule_intel(rule_id, "refresh")
+    conn = get_db()
+    checked = sum(1 for s in intel["strings"] if (s.get("ti") or {}).get("checked"))
+    audit(conn, "intel_refresh", user=user, request=request, target=("rule", rule_id),
+          details={"fp_risk": intel["fp_risk"], "strings": len(intel["strings"]),
+                   "ti_checked": checked, "target_family": intel["target_family"]["name"]})
+    conn.commit()
+    rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
+    conn.close()
+    return _intel_response(rule)
 
 @app.get("/rules/{rule_id}/export")
 def export_rule(rule_id: int, request: Request, user=Depends(get_current_user)):

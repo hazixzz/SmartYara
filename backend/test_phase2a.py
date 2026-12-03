@@ -22,6 +22,9 @@ os.environ.update({
     "ADMIN_PASSWORD": ADMIN_PW,
     "FRONTEND_ORIGINS": "https://smartyara.example",
     "RAG_ENABLED": "false",     # RAG is tested in test_phase2b with a fake KB
+    # Phase 2C: no real benign corpus or threat-intel calls in these tests
+    "BENIGN_DIR": os.path.join(TMP, "no_benign_corpus"),
+    "TI_ENABLED": "false",
     # the real defaults, so the limits are tested as configured
     "LOGIN_RATE_LIMIT": "5/minute",
     "REGISTER_RATE_LIMIT": "3/minute",
