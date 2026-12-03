@@ -192,6 +192,27 @@ class ApiService {
     throw _error(response, 'Failed to approve rule');
   }
 
+  // Strength analysis of a rule: strings (kind, tier, threat-intel verdict,
+  // benign hits), target family/type, ATT&CK mapping, FP risk, benign scan.
+  static Future<Map<String, dynamic>> getRuleIntel(int ruleId) async {
+    final response = await http.get(
+      Uri.parse('$baseUrl/rules/$ruleId/intel'),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode == 200) return jsonDecode(response.body);
+    throw _error(response, 'Failed to load rule strength');
+  }
+
+  // Re-runs the threat-intel lookups (not from the cache) and the analysis.
+  static Future<Map<String, dynamic>> refreshRuleIntel(int ruleId) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/rules/$ruleId/intel/refresh'),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode == 200) return jsonDecode(response.body);
+    throw _error(response, 'Failed to refresh threat intel');
+  }
+
   // Returns the .yar file name (from Content-Disposition) and its bytes.
   static Future<({String filename, Uint8List bytes})> exportRule(
       int ruleId) async {

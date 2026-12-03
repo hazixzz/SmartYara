@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/api_service.dart';
 import '../services/file_download.dart';
+import 'strength_panel.dart';
 
 const _bg = Color(0xFF0D1B2A);
 const _panel = Color(0xFF112240);
@@ -52,6 +53,8 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   bool _saving = false;
   bool _approving = false;
   bool _exporting = false;
+  Map<String, dynamic>? _intel;   // strength analysis (GET /rules/{id}/intel)
+  bool _refreshingIntel = false;
 
   bool get _dirty => _editor.text != _savedText;
   bool get _isValid => _rule?['is_valid'] == 1 || _rule?['is_valid'] == true;
@@ -87,12 +90,37 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
         _applyRule(Map<String, dynamic>.from(d['rule']));
         _loading = false;
       });
+      _loadIntel();
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _loadError = e.toString();
         _loading = false;
       });
+    }
+  }
+
+  Future<void> _loadIntel() async {
+    if (_rule == null) return;
+    try {
+      final intel = await ApiService.getRuleIntel(_ruleId);
+      if (mounted) setState(() => _intel = intel);
+    } catch (_) {
+      // the rule is still usable without its strength analysis
+    }
+  }
+
+  Future<void> _refreshIntel() async {
+    setState(() => _refreshingIntel = true);
+    try {
+      final intel = await ApiService.refreshRuleIntel(_ruleId);
+      if (!mounted) return;
+      setState(() => _intel = intel);
+      _snack('Threat intel refreshed');
+    } catch (e) {
+      if (mounted) _snack('$e', error: true);
+    } finally {
+      if (mounted) setState(() => _refreshingIntel = false);
     }
   }
 
@@ -135,6 +163,7 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
         _note.clear();
       });
       _snack(r['message'] ?? 'Saved');
+      _loadIntel();   // the server re-analysed the edited rule
     } on ApiException catch (e) {
       if (!mounted) return;
       if (e.statusCode == 422) {
@@ -282,6 +311,14 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
                 const SizedBox(height: 12),
                 _buildSaveRow(),
                 const SizedBox(height: 20),
+                if (_intel != null) ...[
+                  StrengthPanel(
+                    intel: _intel!,
+                    refreshing: _refreshingIntel,
+                    onRefresh: _refreshIntel,
+                  ),
+                  const SizedBox(height: 20),
+                ],
                 if (_hasExplanation) ...[
                   _buildExplanation(),
                   const SizedBox(height: 20),
@@ -558,8 +595,10 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
               spacing: 8,
               runSpacing: 6,
               children: techniques.map((t) => Tooltip(
+                    // evidence is a list of strings (Phase 2B) or of
+                    // {string_id, value} objects (Phase 2C)
                     message: 'Evidence: '
-                        '${List<String>.from(t['evidence'] ?? []).join(', ')}',
+                        '${(t['evidence'] as List? ?? []).map((e) => e is Map ? e['value'] : e).join(', ')}',
                     child: Container(
                       padding:
                           const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
