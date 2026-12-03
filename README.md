@@ -329,6 +329,10 @@ python eval/run_eval.py --artifacts path\to\artifacts --benign path\to\clean_fil
   mitre_techniques, ti_verified, tightened and core_match (the strings match
   the artifact with the file-type check removed, since text samples are not
   PE files).
+- Phase 3A: Environment 1 runs on every rule; columns env1_status, n_pass,
+  n_warn, n_fail, yara_x_ok, benign_hits, n_strong_medium, has_wide,
+  companion_rule, detected_techniques, observed_behaviours, and a second
+  summary table.
 
 ---
 
@@ -387,11 +391,12 @@ scanned against it.
 - Strings in at least `BENIGN_DROP_THRESHOLD` (5%) of clean files are dropped.
 
 Strings are named by tier (`$s_strong_1`, `$s_med_1`, `$s_weak_1`) and the
-condition needs **at least 1 strong string (or 2 medium) AND N strings in
-total**; weak strings can only add to the count, never fire the rule alone.
-With no strong or medium string the rule is marked **low confidence**. Every
-rule gets an **FP risk** (low / medium / high) with the reason, in its meta and
-in the API. `STRING_TIERS=false` goes back to the Phase 2B builder.
+condition needs **at least 1 strong string OR 2 medium, AND N strings in
+total** (e.g. `(1 of ($s_strong_*) or 2 of ($s_med_*)) and 2 of them`), so no
+single IOC is required on its own; weak strings can only add to the count,
+never fire the rule alone. Every rule gets an **FP risk** (low / medium /
+high) with the reason, in its meta and in the API. Confidence is set by code
+(see Phase 3A). `STRING_TIERS=false` goes back to the Phase 2B builder.
 
 **5. File-type targeting.** The rule's target is detected from its strings:
 
@@ -402,9 +407,9 @@ in the API. `STRING_TIERS=false` goes back to the Phase 2B builder.
 | script / ransom note / document | file size only (`< 1MB` / `< 200KB` / `< 20MB`) |
 | memory / unknown | none |
 
-When an artifact has both binary strings and ransom-note text, SmartYARA
-writes **two rules in the same `.yar`**: the main rule (PE) and
-`<name>_RansomNote` (size only). They are kept in one rule text so that
+When an artifact has both binary strings and ransom-note evidence, SmartYARA
+writes **two rules in the same `.yar`**: the main rule (PE) and a companion
+`<name>_RansomNote` rule (see Phase 3A). They are kept in one rule text so that
 versions, editing, approval and export keep working as before.
 
 **6. Benign scan and one tightening.** After generation the rule is scanned
@@ -434,6 +439,105 @@ Editing or restoring a rule re-runs the analysis (TI from the cache only).
 
 ---
 
+## Rule quality, Environment 1 and the automated review (Phase 3A)
+
+### Rule-quality rules (all families; no family-specific values in code)
+
+- **Candidates.** Besides the model's strings, `intel/candidates.py` lists
+  every usable string in the artifact: extracted indicators, file names, onion
+  hosts, GUIDs, mutexes, unusual file extensions, quoted note phrases,
+  commands and hashes. If the model's strings give fewer than
+  `RULE_MIN_STRONG_MEDIUM` (4) strong/medium strings, the best candidates are
+  added, so a variant with one changed IOC still matches. Every candidate is
+  reported as kept / dropped / not used, with the reason (Rule Review →
+  intel API `candidates`).
+- **Never strong:** generic file names (`payload.bin`, `update.exe`,
+  `config.ini`, ...: one list in `intel/classify.py`) are at most medium, weak
+  if a clean file has them. Private IPs are weak. Hashes are never rule strings
+  (a file can't contain its own hash); they are threat-intel evidence for the
+  family only.
+- **GUIDs** are their own kind: medium, strong if TI-verified or the artifact
+  says the GUID is a mutex.
+- **Brittle strings are dropped:** log lines with timestamps or PIDs, strings
+  longer than `STRING_MAX_LEN` (80; not URLs, registry keys or paths),
+  sandbox file names containing a hash, random temp names (`73E.tmp`), links
+  to the analysis report. User-profile paths (`C:\Users\Admin\...`) become the
+  file name.
+- **Weak cap:** at most `RULE_MAX_WEAK` (4) weak strings, never more than
+  strong+medium + 2; the most specific are kept. `RULE_MAX_STRINGS` caps the
+  total.
+- **Encoding:** text strings of Windows PE and ransom-note rules get
+  `ascii wide` (Windows programs often store text as UTF-16) unless the
+  artifact names one encoding for that string; `nocase` only for domains,
+  URLs, file names/paths, registry keys and extensions.
+- **Companion ransom-note rule:** when the artifact has ransom-note file
+  names, onion addresses or note phrases and the main target is a binary,
+  `<name>_RansomNote` is added (no PE check, `filesize < 200KB`, ascii wide)
+  from the note-content strings (onions, contact emails, note phrases); it
+  needs at least 2. Both rules are in the same version, exported together in
+  one `.yar` and validated separately.
+- **ATT&CK, two lists:** *detected techniques* have their evidence string IN
+  the rule and go into `meta.mitre_attack`; *observed behaviours* have
+  evidence only in the artifact (e.g. API calls left out because clean
+  software uses them) and are shown in the UI and rationale, never in meta.
+  Both are validated against the STIX data.
+- **Meta:** `malware_family` keeps the version label from the report
+  (`LockBit 2.0`, not `LockBit`), `reference` lists the threat-intel links
+  behind the verdicts, `mitre_attack` only the detected techniques.
+
+### Confidence policy (set by code, never by the model)
+
+| Level | When |
+|-------|------|
+| high | ≥ 1 IOC verified by threat intel for the target family, 0 clean-file hits, ≥ 3 strong/medium strings, **and a passing SIEM-lab test** (Phase 3B) |
+| medium | the static checks pass (Environment 1 has no FAIL), no lab test yet |
+| low | otherwise |
+
+A rule that was never lab-tested can't be high. The reason is shown with the
+level and added to the rationale.
+
+### Environment 1: static validation
+
+`backend/validation/env1.py` validates the current version of a rule (each
+YARA rule in it separately) and stores the report in the `rule_validations`
+table. It runs automatically after generation and after every saved edit or
+restore; **Re-validate** (`POST /rules/{id}/validate`) runs it again.
+
+| Check | Fails when | Warns when |
+|-------|-----------|------------|
+| Compiles (yara-python, YARA-X) | a compiler rejects the rule | YARA-X not installed / warnings |
+| Lint | `or true`, a file-type check that matches alone | generic name, missing meta, duplicate/unused strings, < 4 bytes, brittle strings, no `wide` on PE text, over-strict ratio |
+| Condition strength | can match on weak strings alone, or with weak + 1 medium and no strong | single-string rule |
+| Grounding | under half the strings are in the artifact | some strings aren't |
+| Benign scan | any clean-file match (files listed) | no corpus |
+| Threat intel | a string is linked to another family | nothing verifiable (says why) |
+| ATT&CK | a detected technique has no evidence | none detected (observed listed) |
+| File type | meta says PE/ELF but no magic check, or a magic check on a note/script | no file type decided |
+| Robustness | – | < 3 strong/medium, or one IOC required on its own |
+| Confidence, self-check | info only | |
+
+Environment 2 (Phase 3B: Wazuh SIEM lab on Ubuntu + Kali with real samples)
+will write to the same table with environment `wazuh-ubuntu` / `wazuh-kali`.
+
+### Automated review checklist and approval
+
+The six manually ticked items are replaced by nine automated rows from
+Environment 1: Rule compiles (yara-python + YARA-X) · Name & meta complete ·
+Strings relevant, grounded & robust · Condition strength · No false positives
+on clean files · IOCs verified by threat intel · MITRE mapping backed by
+evidence · Correct file-type targeting & encoding · Tested in SIEM lab
+(Ubuntu + Kali), which says "not run yet" until Phase 3B.
+
+The analyst stays in the loop: they tick **I reviewed the automated results**
+and press Approve. The server blocks approval if any row is FAIL, if the rule
+changed after its last validation (re-validate first), or if a WARN row has
+no justification (at least 10 characters). The approval stores a snapshot of
+the rows, the justifications and the validation it was based on, and the
+audit log records them. Rules approved before Phase 3A keep showing their old
+manual checklist.
+
+---
+
 ## API endpoints
 
 All endpoints except register/login need `Authorization: Bearer <token>`.
@@ -454,7 +558,9 @@ All endpoints except register/login need `Authorization: Bearer <token>`.
 | POST | `/rules/{rule_id}/versions/{version}/restore` | Copy an old version into a new version |
 | GET | `/rules/{rule_id}/intel` | Strength analysis: strings with kind, tier, TI verdict and clean-file hits; target family and type; confidence; FP risk; benign scan; ATT&CK with evidence |
 | POST | `/rules/{rule_id}/intel/refresh` | Ask the TI providers again, bypassing the cache (rate limited, audited) |
-| POST | `/rules/{rule_id}/approve` | Approve with the completed checklist |
+| GET | `/rules/{rule_id}/validation` | Latest Environment 1 report and automated checklist (`stale` if the rule changed since) |
+| POST | `/rules/{rule_id}/validate` | Re-run the analysis and Environment 1 (rate limited, audited) |
+| POST | `/rules/{rule_id}/approve` | Approve: `{"reviewed": true, "justifications": {row_id: text}}`; blocked by FAIL rows or a stale validation |
 | GET | `/rules/{rule_id}/export` | Download an approved rule as `.yar` |
 | GET | `/dashboard/stats` | Counts of artifacts, rules, approved/draft rules, indicators |
 | GET | `/admin/users` | Admin: list users (role, active, last login, lockout) |
@@ -500,6 +606,10 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `INTEL_REFRESH_RATE_LIMIT` | `5/minute` | Per user, for **Refresh threat intel** |
 | `BENIGN_DIR` | `backend/benign_corpus` | Clean-file corpus; if missing, the benign checks are skipped |
 | `BENIGN_DROP_THRESHOLD` | `0.05` | Drop strings found in at least this share of clean files |
+| `RULE_MAX_WEAK` / `RULE_MAX_STRINGS` | `4` / `20` | Most weak strings / strings in a rule |
+| `RULE_MIN_STRONG_MEDIUM` | `4` | Top a rule up from the artifact's candidates until it has this many strong/medium strings |
+| `STRING_MAX_LEN` | `80` | Longer strings are dropped as brittle (not URLs, registry keys or paths) |
+| `VALIDATE_RATE_LIMIT` | `10/minute` | Per user, for **Re-validate** |
 | `GCP_NLP_API_KEY` | – | Google NLP; without it indicators come from regex |
 | `MAX_UPLOAD_MB` | `5` | Largest accepted upload |
 | `ALLOWED_EXTENSIONS` | `txt,log,json,csv,xml,md` | Accepted upload types (keep the frontend picker in sync) |
@@ -522,6 +632,7 @@ python test_phase2a.py
 python test_phase2b.py
 python test_fixes_2b.py
 python test_phase2c.py
+python test_phase3a.py
 ```
 
 `test_phase2b.py` uses a fake Ollama and a tiny fake knowledge base, so it
