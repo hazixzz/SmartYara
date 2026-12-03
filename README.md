@@ -231,6 +231,14 @@ the rule:
   check (`uint16(0) == 0x5A4D or ...`) and references to undefined strings are
   repaired. The checker computes the fewest strings that can fire a condition
   (`n_required`), which the evaluation also reports.
+- **Not too strict either:** with 5 or more strings, a condition that needs
+  80% or more of them (e.g. `all of them` with 7 strings) is relaxed to
+  `max(2, ceil(0.6 x n)) of them` (`CONDITION_MAX_REQUIRED_RATIO`), e.g.
+  all of 7 → 5 of 7, so small variants still match. The rationale says so.
+- **Name and meta set by code:** the model's rule name is cleaned (no invented
+  dates, at most 64 characters; generic names like `MalwareArtifact` become
+  e.g. `SmartYARA_ProcessInjection_RunKey_report`), and `date`, `author`,
+  `generated_by` and `version` are always filled in by SmartYARA.
 - **One repair attempt:** if the JSON can't be used or the rule doesn't
   compile, the error is sent back to the same model once; then the next model
   in the chain is tried, and finally the template.
@@ -238,9 +246,15 @@ the rule:
 
 **RAG** (`RAG_ENABLED=true`). For each artifact, the indicators and a short
 excerpt are embedded with Ollama `nomic-embed-text`, and the `RAG_TOP_K` most
-similar real rules from the knowledge base (above `RAG_MIN_SCORE`) are added
-to the prompt as **style examples only** (their strings are dropped unless
-they appear in the artifact). The rules used are stored with the generated
+similar real rules from the knowledge base are added to the prompt as **style
+examples only** (their strings are dropped unless they appear in the
+artifact). Rules are ranked by a hybrid score, `0.7 x cosine + 0.3 x keyword
+overlap` (`RAG_OVERLAP_WEIGHT`), where the overlap counts distinctive
+indicators and API names the rule shares with the artifact; only rules
+scoring at least `RAG_MIN_SCORE` (0.55) are used. The threshold was
+calibrated on 5 sample artifacts: see
+[backend/eval/rag_calibration.md](backend/eval/rag_calibration.md) (cosine
+alone could not tell relevant from unrelated rules). The rules used are stored with the generated
 rule and shown on Rule Review as **"Based on similar rules"**. If Ollama or
 the knowledge base is unavailable, RAG is skipped with a log line and the
 upload still works.
@@ -260,7 +274,7 @@ From `backend/`:
 
 ```powershell
 python rag/build_kb.py --limit 500        # quick: about 4-5 minutes, 3.6 MB
-python rag/build_kb.py --rebuild          # all ~2,940 usable core rules: about 12 minutes, about 19 MB
+python rag/build_kb.py --rebuild          # all 2,938 usable core rules: about 11 minutes, 20.7 MB
 python rag/build_kb.py --rebuild --exclude-family emotet,qakbot   # hold families out
 ```
 
@@ -269,9 +283,15 @@ python rag/build_kb.py --rebuild --exclude-family emotet,qakbot   # hold familie
 - Of its 5,081 rules, 2,127 come from repositories with no licence and are
   skipped by default (`--include-unlicensed` to use them), and 16 don't
   compile on their own; about 2,940 are usable.
-- Parsing takes about 3 minutes; embedding about 7 seconds per 50 rules on a
-  GTX 1650. Each batch is saved, so an interrupted build continues where it
+- Measured on a GTX 1650: the full build took 673 s (about 3.5 minutes of
+  parsing, then about 6 rules per second of embedding) and made a 20.7 MB
+  file. Each batch is saved, so an interrupted build continues where it
   stopped when you run the same command again.
+- **Rebuild the knowledge base** (`--rebuild`) after changing the embedding
+  model or `rag/build_kb.py`. Changes to the ranking (`rag/kb.py`, the
+  `RAG_*` settings) don't need a rebuild.
+- To check what RAG retrieves, run `python eval/calibrate_rag.py`: it prints the
+  top 5 rules per sample artifact with cosine, overlap and final scores.
 - Use `--rules-dir path\to\rules` for local `.yar` files (e.g. a clone of
   Neo23x0 signature-base) instead of downloading.
 - `--exclude-family a,b` leaves those families out (matched in rule names,
@@ -350,13 +370,16 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `LOGIN_MAX_FAILURES` / `LOCKOUT_MINUTES` | `5` / `15` | Failed logins in a row before lockout, and its length |
 | `GEMINI_API_KEY` | – | Gemini key; without it Gemini is skipped |
 | `GEMINI_MODEL` | `gemini-3.6-flash` | Main Gemini model |
-| `GEMINI_FALLBACK_MODEL` | empty | Optional second Gemini model |
+| `GEMINI_FALLBACK_MODEL` | empty (recommended: `gemini-3.5-flash-lite`) | Second Gemini model; flash-lite kept answering in 2-4 s while the full models returned 503/429 |
+| `GEMINI_OVERLOAD_ATTEMPTS` / `GEMINI_FALLBACK_RESERVE` | `2` / `30` | Attempts on an overloaded (429/503) model before trying the next one; seconds of the budget kept for the fallback model |
 | `GEMINI_TIMEOUT` / `GEMINI_TOTAL_BUDGET` | `90` / `90` | Seconds per Gemini request / for all Gemini attempts |
 | `OLLAMA_ENABLED`, `OLLAMA_URL`, `OLLAMA_MODEL` | `true`, `http://127.0.0.1:11434`, `qwen2.5-coder:3b` | Local backup model |
 | `OLLAMA_NUM_CTX` | `6144` | Ollama context size (6144 fits fully on a 4 GB GPU with the 3B model) |
 | `STRUCTURED_OUTPUT` | `true` | JSON output + rule builder; `false` = old raw-YARA prompt |
 | `RAG_ENABLED` | `true` | Add similar knowledge-base rules to the prompt |
-| `RAG_TOP_K` / `RAG_MIN_SCORE` | `3` / `0.5` | How many similar rules, and the minimum cosine similarity |
+| `RAG_TOP_K` / `RAG_MIN_SCORE` | `3` / `0.55` | How many similar rules, and the minimum hybrid score (calibrated) |
+| `RAG_OVERLAP_WEIGHT` | `0.3` | Weight of keyword overlap in the hybrid score (the rest is cosine) |
+| `CONDITION_MAX_REQUIRED_RATIO` | `0.6` | With 5+ strings, a condition needing 80%+ of them is relaxed to this share |
 | `RAG_KB_PATH` / `RAG_EMBED_MODEL` | `backend/rag/kb.sqlite` / `nomic-embed-text` | Knowledge base file and Ollama embedding model |
 | `GCP_NLP_API_KEY` | – | Google NLP; without it indicators come from regex |
 | `MAX_UPLOAD_MB` | `5` | Largest accepted upload |
@@ -378,6 +401,7 @@ python test_indicators.py
 python test_phase1.py
 python test_phase2a.py
 python test_phase2b.py
+python test_fixes_2b.py
 ```
 
 `test_phase2b.py` uses a fake Ollama and a tiny fake knowledge base, so it
