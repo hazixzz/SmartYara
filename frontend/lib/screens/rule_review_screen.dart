@@ -282,6 +282,10 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
                 const SizedBox(height: 12),
                 _buildSaveRow(),
                 const SizedBox(height: 20),
+                if (_hasExplanation) ...[
+                  _buildExplanation(),
+                  const SizedBox(height: 20),
+                ],
                 if (_indicators.isNotEmpty) _buildIndicators(),
               ],
             ),
@@ -476,6 +480,105 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
         ),
       ),
     ]);
+  }
+
+  List<Map<String, dynamic>> _listOf(String key) =>
+      List<Map<String, dynamic>>.from(
+          (_rule?[key] as List?)?.map((e) => Map<String, dynamic>.from(e)) ?? []);
+
+  bool get _hasExplanation =>
+      (_rule?['rationale'] as String?)?.isNotEmpty == true ||
+      _listOf('rag_sources').isNotEmpty ||
+      _listOf('attack_techniques').isNotEmpty;
+
+  // "Why this rule": the model's rationale, the knowledge-base rules it was
+  // shown as examples (RAG), and ATT&CK techniques suggested by the APIs.
+  Widget _buildExplanation() {
+    final rationale = _rule?['rationale'] as String?;
+    final sources = _listOf('rag_sources');
+    final techniques = _listOf('attack_techniques');
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: _panel,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            const Icon(Icons.lightbulb_outline, color: Colors.amberAccent, size: 18),
+            const SizedBox(width: 8),
+            const Text('Why this rule',
+                style: TextStyle(
+                    color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15)),
+            const SizedBox(width: 8),
+            Text('(from generation, version 1)',
+                style: TextStyle(color: Colors.white38, fontSize: 11)),
+          ]),
+          if (rationale != null && rationale.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(rationale,
+                style: const TextStyle(color: Colors.white70, fontSize: 13, height: 1.5)),
+          ],
+          if (sources.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            const Text('Based on similar rules:',
+                style: TextStyle(color: Colors.white54, fontSize: 12)),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: sources.map((s) => Tooltip(
+                    message: 'From ${s['repository'] ?? 'unknown'}; similarity '
+                        '${s['score']}. Shown to the model as a style example only.',
+                    child: Container(
+                      padding:
+                          const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: _cyan.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: _cyan.withValues(alpha: 0.3)),
+                      ),
+                      child: Text('${s['name']}  ${s['score']}',
+                          style: const TextStyle(
+                              color: _cyan, fontSize: 11, fontFamily: 'monospace')),
+                    ),
+                  )).toList(),
+            ),
+          ],
+          if (techniques.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            const Text('MITRE ATT&CK hints (from APIs and strings in the artifact):',
+                style: TextStyle(color: Colors.white54, fontSize: 12)),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: techniques.map((t) => Tooltip(
+                    message: 'Evidence: '
+                        '${List<String>.from(t['evidence'] ?? []).join(', ')}',
+                    child: Container(
+                      padding:
+                          const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: Colors.purpleAccent.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                            color: Colors.purpleAccent.withValues(alpha: 0.4)),
+                      ),
+                      child: Text('${t['id']}  ${t['name']}',
+                          style: const TextStyle(
+                              color: Colors.purpleAccent, fontSize: 11)),
+                    ),
+                  )).toList(),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   Widget _buildIndicators() {
