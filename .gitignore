@@ -24,3 +24,7 @@ backend/rag/kb.sqlite*
 backend/rag/downloads/
 # evaluation outputs
 backend/eval/out/
+
+# Phase 2C: ATT&CK data and the benign corpus (built locally)
+backend/intel/data/
+backend/benign_corpus/
