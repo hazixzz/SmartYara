@@ -1570,7 +1570,8 @@ def admin_reset_password(user_id: int, req: ResetPasswordRequest, request: Reque
 
 # ── Admin: audit log ──────────────────────────────────────────────────────────
 @app.get("/admin/audit-logs")
-def admin_audit_logs(user: Optional[str] = None, action: Optional[str] = None,
+def admin_audit_logs(request: Request, user: Optional[str] = None,
+                     action: Optional[str] = None,
                      date_from: Optional[str] = None, date_to: Optional[str] = None,
                      limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0),
                      admin=Depends(require_admin)):
@@ -1595,6 +1596,14 @@ def admin_audit_logs(user: Optional[str] = None, action: Optional[str] = None,
     rows = conn.execute(f"SELECT * FROM audit_logs {clause} ORDER BY id DESC LIMIT ? OFFSET ?",
                         params + [limit, offset]).fetchall()
     actions = [r[0] for r in conn.execute("SELECT DISTINCT action FROM audit_logs ORDER BY 1")]
+    # reading the log is itself logged (after the query, so the page shown
+    # doesn't include its own view)
+    audit(conn, "audit_view", user=admin, request=request,
+          details={"filters": {k: v for k, v in (("user", user), ("action", action),
+                                                 ("date_from", date_from),
+                                                 ("date_to", date_to)) if v},
+                   "limit": limit, "offset": offset, "returned": len(rows)})
+    conn.commit()
     conn.close()
     items = []
     for r in rows:

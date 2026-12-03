@@ -525,6 +525,23 @@ def test_own_password_change_signs_out_other_sessions():
     actions = [r["action"] for r in audit_rows() if r["username"] == "changer"]
     assert "password_change_failed" in actions and "password_change" in actions
 
+# ── A2. Viewing the audit log is logged ─────────────────────────────────────
+def test_viewing_audit_log_is_audited():
+    before = len(audit_rows("audit_view"))
+    r = client.get("/admin/audit-logs", headers=ADMIN,
+                   params={"action": "upload", "limit": 5, "offset": 0})
+    assert r.status_code == 200
+    # the page returned doesn't contain its own view row
+    assert all(i["action"] != "audit_view" for i in r.json()["items"])
+    views = audit_rows("audit_view")
+    assert len(views) == before + 1
+    row = views[-1]
+    assert row["username"] == ADMIN_NAME
+    assert '"action": "upload"' in row["details"] and '"limit": 5' in row["details"]
+    # analysts are refused (403) and that isn't a view
+    client.get("/admin/audit-logs", headers=analyst("nosy_analyst"))
+    assert len(audit_rows("audit_view")) == before + 1
+
 # keep the tamper test last: it breaks the audit chain on purpose
 _tamper = test_verify_detects_tampering
 del test_verify_detects_tampering
