@@ -11,7 +11,8 @@ analyze_condition() works out the smallest number of strings that can fire a
 condition; analyze_rule_text() gives the same metrics for any rule text
 (used by the evaluation script for raw and template rules too).
 """
-import itertools, json, math, re
+import itertools, json, math, os, re
+from datetime import datetime
 from typing import Optional
 
 ALLOWED_MODIFIERS = ("ascii", "wide", "nocase", "fullword")
@@ -19,6 +20,31 @@ THREAT_LEVELS = ("low", "medium", "high")
 MAX_STRINGS = 20
 MAX_STRING_LENGTH = 300
 MAX_TAGS = 10
+MAX_RULE_NAME = 64
+# With this many strings or more, a condition may not demand nearly all of
+# them: "all of 7" misses small variants, so it is relaxed to
+# max(2, ceil(CONDITION_MAX_REQUIRED_RATIO * count)) of them
+RELAX_MIN_STRINGS = 5
+RELAX_TRIGGER_RATIO = 0.8
+CONDITION_MAX_REQUIRED_RATIO = float(os.getenv("CONDITION_MAX_REQUIRED_RATIO", "0.6"))
+
+# Names a model gives when it has nothing specific to say (compared without
+# underscores and digits)
+GENERIC_RULE_NAMES = {
+    "rule", "yararule", "malware", "malwarerule", "malwareartifact", "artifact",
+    "artifactrule", "detection", "detect", "detectmalware", "malwaredetection",
+    "generic", "genericmalware", "sample", "test", "testrule", "malicious",
+    "maliciousartifact", "suspicious", "unknown", "unknownmalware", "smartyararule",
+}
+# Short behaviour words for rule names, by ATT&CK technique (most telling first)
+BEHAVIOUR_NAMES = [
+    ("T1486", "Ransomware"), ("T1490", "ShadowDelete"), ("T1055", "ProcessInjection"),
+    ("T1056.001", "Keylogger"), ("T1003.001", "CredDump"), ("T1115", "ClipboardSteal"),
+    ("T1113", "ScreenCapture"), ("T1105", "Downloader"), ("T1071.001", "WebC2"),
+    ("T1547.001", "RunKey"), ("T1053.005", "SchedTask"), ("T1543.003", "Service"),
+    ("T1059.001", "PowerShell"), ("T1622", "AntiDebug"), ("T1134", "TokenManip"),
+    ("T1112", "Registry"),
+]
 
 RULE_SCHEMA = {
     "type": "object",
@@ -154,6 +180,8 @@ def _identifier(value: str, fallback: str, max_len: int = 128) -> str:
     ident = re.sub(r"[^A-Za-z0-9_]", "_", value or "").strip("_")
     if not ident:
         ident = fallback
+    if not ident:
+        return ""   # e.g. a tag made only of punctuation
     if ident[0].isdigit():
         ident = "_" + ident
     if ident.lower() in YARA_KEYWORDS:
@@ -391,14 +419,15 @@ def _walk(node):
     elif node[0] == "not":
         yield from _walk(node[1])
 
-MAX_REQUIRED_CHECK = 4
+MAX_CONDITION_EVALUATIONS = 50_000   # caps the subset search on big rules
 
 def analyze_condition(condition: str, string_ids: list[str]) -> dict:
     """n_required: the fewest strings that can make the condition true (with
-    every non-string check assumed true); 5 means "more than 4".
-    Never raises: problems are reported in "error"."""
-    result = {"parsed": False, "n_required": None, "undefined": [], "has_true": False,
-              "filetype_checks": [], "error": None}
+    every non-string check assumed true). Exact unless the rule is so big that
+    the search budget runs out; then n_required is a lower bound and
+    n_required_exact is False. Never raises: problems are in "error"."""
+    result = {"parsed": False, "n_required": None, "n_required_exact": True,
+              "undefined": [], "has_true": False, "filetype_checks": [], "error": None}
     try:
         tree = _Parser(condition).parse()
     except ConditionError as e:
@@ -423,18 +452,65 @@ def analyze_condition(condition: str, string_ids: list[str]) -> dict:
                 result["undefined"].append(f"${ref}")
         elif ref not in string_ids:
             result["undefined"].append(f"${ref}")
-    for k in range(0, min(len(string_ids), MAX_REQUIRED_CHECK) + 1):
+    spent = 0
+    for k in range(0, len(string_ids) + 1):
+        spent += math.comb(len(string_ids), k)
+        if spent > MAX_CONDITION_EVALUATIONS:
+            result["n_required"], result["n_required_exact"] = k, False
+            break
         if any(_evaluate(tree, set(combo), string_ids)
                for combo in itertools.combinations(string_ids, k)):
             result["n_required"] = k
             break
     else:
-        result["n_required"] = MAX_REQUIRED_CHECK + 1
+        result["n_required"] = len(string_ids) + 1   # can never be true
     return result
 
 def min_required_strings(n_strings: int) -> int:
     """The policy: 2 strings must match when there are 2 or more."""
     return 2 if n_strings >= 2 else 1
+
+def max_required_strings(n_strings: int, ratio: Optional[float] = None) -> Optional[int]:
+    """The most strings a condition may demand, or None if there's no cap
+    (fewer than RELAX_MIN_STRINGS strings: "all of 3" is fine)."""
+    if n_strings < RELAX_MIN_STRINGS:
+        return None
+    ratio = CONDITION_MAX_REQUIRED_RATIO if ratio is None else ratio
+    return max(2, math.ceil(ratio * n_strings))
+
+def is_over_strict(n_required: Optional[int], n_strings: int) -> bool:
+    return (n_strings >= RELAX_MIN_STRINGS and n_required is not None
+            and n_required >= math.ceil(RELAX_TRIGGER_RATIO * n_strings))
+
+# ── Rule names (set by code; the model's name is only a suggestion) ──────────
+_DATE_IN_NAME = re.compile(r"(?<![0-9])(?:(?:19|20)\d{2}[-_]?\d{2}[-_]?\d{2}|(?:19|20)\d{2})(?![0-9])")
+
+def clean_rule_name(suggested: str, artifact_text: str, filename: str,
+                    technique_ids: Optional[list[str]] = None) -> tuple[str, list[str]]:
+    """A valid YARA identifier (<= MAX_RULE_NAME chars) and notes on what was
+    changed. Dates/years that don't appear in the artifact are removed (models
+    invent them), and generic names are replaced by one built from the main
+    behaviour and the filename, e.g. SmartYARA_ProcessInjection_RunKey_report."""
+    notes = []
+    # plain cleanup first; keywords and leading digits are handled at the end,
+    # so a suggested name like "rule" is still recognised as generic
+    name = re.sub(r"[^A-Za-z0-9_]", "_", suggested or "").strip("_")
+    for m in reversed(list(_DATE_IN_NAME.finditer(name))):
+        if m.group() not in (artifact_text or ""):
+            name = name[:m.start()] + name[m.end():]
+            notes.append(f"removed invented date {m.group()!r} from the rule name")
+    name = re.sub(r"_{2,}", "_", name).strip("_")
+    if re.sub(r"[_0-9]", "", name).lower() in GENERIC_RULE_NAMES or len(name) < 3:
+        behaviours = [word for tid, word in BEHAVIOUR_NAMES if tid in (technique_ids or [])][:2]
+        stem = _identifier(os.path.splitext(os.path.basename(filename or ""))[0], "artifact", 40)
+        replacement = "_".join(["SmartYARA"] + behaviours + [stem])
+        notes.append(f"replaced generic rule name {suggested!r} with {replacement!r}")
+        name = replacement
+    if name[0].isdigit():
+        name = "_" + name
+    if name.lower() in YARA_KEYWORDS:
+        name += "_rule"
+    return name[:MAX_RULE_NAME].rstrip("_"), notes
 
 def n_of_condition(n: int, n_strings: int) -> str:
     n = max(1, min(n, n_strings))
@@ -460,10 +536,13 @@ def parse_rule_json(text: str) -> dict:
 
 def build_rule(spec: dict, indicators: list[dict], artifact_text: str, *,
                fallback_name: str = "smartyara_rule", date: str = "",
-               attack_techniques: Optional[list[str]] = None) -> dict:
-    """Turns the model's JSON into YARA text. Returns {"rule_text", "rationale",
-    "notes", "n_strings", "n_dropped", "grounded_ratio", "condition_type",
-    "n_required"}; raises BuildError if no acceptable rule can be made."""
+               attack_techniques: Optional[list[str]] = None,
+               generated_by: str = "") -> dict:
+    """Turns the model's JSON into YARA text. Returns {"rule_text", "rule_name",
+    "rationale", "notes", "n_strings", "n_dropped", "grounded_ratio",
+    "condition_type", "n_required", "relaxed"}; raises BuildError if no
+    acceptable rule can be made. The rule name and meta (date, author,
+    generated_by, version) are set here, not taken from the model."""
     notes = []
     hay = _haystack(indicators, artifact_text)
     hay_lower = hay.lower()
@@ -569,13 +648,30 @@ def build_rule(spec: dict, indicators: list[dict], artifact_text: str, *,
             notes.append(f"raised n from {n} to {needed} (at least {needed} strings must match)")
         condition = n_of_condition(max(n, needed), len(ids))
 
+    # too strict: demanding (nearly) every string misses small variants
+    rationale_extra = None
+    check = analyze_condition(condition, ids)
+    if is_over_strict(check["n_required"], len(ids)):
+        cap = max_required_strings(len(ids))
+        before = ("all" if check["n_required"] >= len(ids) else str(check["n_required"]))
+        relaxed = n_of_condition(cap, len(ids))
+        if check["filetype_checks"]:
+            relaxed = f"{check['filetype_checks'][0]} and {relaxed}"
+        notes.append(f"condition {condition!r} relaxed to {relaxed!r} "
+                     f"(needed {before} of {len(ids)} strings)")
+        rationale_extra = (f"Condition relaxed from {before} of {len(ids)} to {cap} of "
+                           f"{len(ids)} so small variants still match.")
+        condition = relaxed
+
     final = analyze_condition(condition, ids)
 
-    name = _identifier(str(spec.get("rule_name", "")), _identifier(fallback_name, "rule"))
+    techniques = list(attack_techniques or [])
+    name, name_notes = clean_rule_name(str(spec.get("rule_name", "")), artifact_text,
+                                       fallback_name, techniques)
+    notes += name_notes
     level = str(spec.get("threat_level", "medium")).lower()
     if level not in THREAT_LEVELS:
         level = "medium"
-    techniques = list(attack_techniques or [])
     tags = []
     for t in list(spec.get("tags") or []) + [t.replace(".", "_") for t in techniques]:
         tag = _identifier(str(t), "", 40)
@@ -583,21 +679,30 @@ def build_rule(spec: dict, indicators: list[dict], artifact_text: str, *,
             tags.append(tag)
     tags = tags[:MAX_TAGS]
 
-    meta = [("description", str(spec.get("description", "")) or "Generated by SmartYARA"),
-            ("author", "SmartYARA"), ("date", date), ("threat_level", level)]
+    # meta comes from code; only the description is the model's (escaped)
+    meta = [("description", str(spec.get("description", "")).strip() or "Generated by SmartYARA"),
+            ("author", "SmartYARA"),
+            ("date", date or datetime.now().strftime("%Y-%m-%d")),
+            ("generated_by", generated_by), ("threat_level", level)]
     if techniques:
         meta.append(("mitre_attack", ", ".join(techniques)))
     lines = [f"rule {name}{' : ' + ' '.join(tags) if tags else ''} {{", "    meta:"]
-    lines += [f'        {k} = "{escape_yara_text(v)[:500]}"' for k, v in meta if v]
+    lines += [f'        {k} = "{escape_yara_text(v[:500])}"' for k, v in meta if v]
+    lines.append("        version = 1")
     lines.append("    strings:")
     for s in kept:
         mods = (" " + " ".join(s["modifiers"])) if s["modifiers"] else ""
         lines.append(f"        ${s['id']} = {s['literal']}{mods}")
     lines += ["    condition:", f"        {condition}", "}"]
 
+    rationale = str(spec.get("rationale", "")).strip()[:2000]
+    if rationale_extra:
+        rationale = f"{rationale} {rationale_extra}".strip()
     return {
         "rule_text": "\n".join(lines),
-        "rationale": str(spec.get("rationale", "")).strip()[:2000] or None,
+        "rule_name": name,
+        "rationale": rationale or None,
+        "relaxed": rationale_extra is not None,
         "notes": notes,
         "n_strings": len(kept),
         "n_dropped": len(dropped),

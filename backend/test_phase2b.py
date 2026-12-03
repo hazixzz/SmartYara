@@ -35,7 +35,7 @@ ARTIFACT = ("CreateRemoteThread VirtualAllocEx WriteProcessMemory\n"
 INDICATORS = main.extract_indicators_regex(ARTIFACT)
 
 def spec(strings, condition=None, **extra):
-    base = {"rule_name": "Test_Rule", "description": "test rule", "threat_level": "high",
+    base = {"rule_name": "Injector_Loader", "description": "test rule", "threat_level": "high",
             "tags": ["loader"], "rationale": "Because these strings are unique.",
             "strings": strings, "condition": condition or {"type": "n_of", "n": 2}}
     base.update(extra)
