@@ -100,8 +100,10 @@ STRUCTURED_OUTPUT = os.getenv("STRUCTURED_OUTPUT", "true").lower() in ("1", "tru
 RAG_ENABLED     = os.getenv("RAG_ENABLED", "true").lower() in ("1", "true", "yes")
 RAG_KB_PATH     = os.getenv("RAG_KB_PATH", rag_kb.DEFAULT_KB_PATH)
 RAG_TOP_K       = int(os.getenv("RAG_TOP_K", "3"))
-RAG_MIN_SCORE   = float(os.getenv("RAG_MIN_SCORE", "0.5"))
+RAG_MIN_SCORE   = float(os.getenv("RAG_MIN_SCORE", "0.55"))   # see eval/rag_calibration.md
 RAG_EMBED_MODEL = os.getenv("RAG_EMBED_MODEL", rag_kb.EMBED_MODEL)
+# hybrid ranking: final = (1 - w) * cosine + w * keyword overlap
+RAG_OVERLAP_WEIGHT = float(os.getenv("RAG_OVERLAP_WEIGHT", "0.3"))
 RAG_EXAMPLE_CHARS = 1200   # each reference rule is cut to this length in the prompt
 
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "uploads")
@@ -822,11 +824,16 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
         examples, skipped = await rag_kb.retrieve(
             indicators, neutralise_injection(raw_text), kb_path=RAG_KB_PATH,
             ollama_url=OLLAMA_URL, model=RAG_EMBED_MODEL, top_k=RAG_TOP_K,
-            min_score=RAG_MIN_SCORE)
+            min_score=RAG_MIN_SCORE, overlap_weight=RAG_OVERLAP_WEIGHT)
         if skipped:
             print(f"[rag] skipped: {skipped}")
+        elif not examples:
+            print(f"[rag] no knowledge-base rule scored >= {RAG_MIN_SCORE}; none used")
         info["rag_sources"] = [{"name": e["name"], "repository": e["repository"],
-                                "score": e["score"]} for e in examples]
+                                "score": e["score"], "cosine": e.get("cosine"),
+                                "overlap": e.get("overlap"),
+                                "shared_terms": e.get("shared_terms", [])[:8]}
+                               for e in examples]
 
     system, prompt = _build_prompt(filename, indicators, raw_text, examples=examples,
                                    structured=structured)

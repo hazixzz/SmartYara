@@ -1,0 +1,20 @@
+Incident notes and execution log (synthetic sample for SmartYARA evaluation)
+
+--- README_RESTORE_FILES.txt (dropped in every folder) ---
+All your files have been encrypted by LockByte.
+Your documents, photos and databases now have the extension .lockbyte
+To restore them, send 0.05 BTC and your personal ID to restore-files@protonmail.example
+Tor support chat: http://lockbyteabcxyz2k3l.onion/chat
+Personal ID: LB-7F3A-91C2
+Do not rename encrypted files or use third-party decryptors.
+
+--- execution log ---
+cmd.exe /c vssadmin.exe delete shadows /all /quiet
+cmd.exe /c bcdedit /set {default} recoveryenabled No
+wmic shadowcopy delete
+CryptAcquireContextW PROV_RSA_AES
+CryptGenKey CALG_AES_256
+CryptEncrypt called 18,442 times
+FindFirstFileW C:\Users\*  FindNextFileW
+MoveFileExW report.docx -> report.docx.lockbyte
+Ransom note written: C:\Users\Public\README_RESTORE_FILES.txt

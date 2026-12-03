@@ -257,7 +257,8 @@ def test_rag_retrieves_closest_rules_into_the_prompt():
         kb.embed_async, main.RAG_KB_PATH = original_embed, original_path
     sources = result.info["rag_sources"]
     assert [s["name"] for s in sources] == ["Injector_Generic"], sources  # others < 0.5
-    assert sources[0]["score"] > 0.9
+    # "score" is the hybrid score since the 2B fixes; the cosine part is stored too
+    assert sources[0]["cosine"] > 0.9
     prompt = fake.prompts[0]
     assert "<reference_rules>" in prompt and "rule Injector_Generic" in prompt
     assert "style and structure only" in prompt and "Ransom_Locker" not in prompt
