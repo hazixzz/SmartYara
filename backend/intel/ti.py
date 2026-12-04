@@ -319,6 +319,8 @@ async def _ask(provider: str, value: str, kind: str, cfg: TIConfig, use_cache: b
     return result
 
 # ── Verdicts ─────────────────────────────────────────────────────────────────
+SHARED_FAMILY_THRESHOLD = 3   # distinct families on one IOC -> shared infrastructure
+
 def verdict_for(kind: str, results: dict[str, dict], target_family: Optional[str]) -> dict:
     """Combine provider results into one verdict with evidence."""
     if kind not in TI_KINDS:
@@ -351,6 +353,14 @@ def verdict_for(kind: str, results: dict[str, dict], target_family: Optional[str
         verdict = "unknown"
     elif target_family and any(same_family(f, target_family) for f in families):
         verdict = "verified_family"
+    elif len({family_key(f) for f in families} - {None}) >= SHARED_FAMILY_THRESHOLD:
+        # linked to many unrelated families (e.g. a public download page that
+        # ransom notes of many families point to): shared infrastructure, not
+        # evidence for any one other family
+        verdict = "malicious_unattributed"
+        notes.append(f"linked to {len(families)} different families ("
+                     f"{', '.join(families[:3])}, ...): shared or public infrastructure, "
+                     "not evidence of one family")
     elif families and target_family:
         verdict = "verified_other_family"
         notes.append(f"linked to {', '.join(families[:3])}, not {target_family}")
