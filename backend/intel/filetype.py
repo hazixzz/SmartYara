@@ -30,6 +30,8 @@ _PE_TEXT = re.compile(r"\bPE32\+?\b|\bMS-DOS executable\b|\bportable executable\
 _PE_STATED = re.compile(r"\b(?:file\s*type|type)\s*:?\s*PE32\+?|\bPE32\+? executable\b", re.I)
 _WIN_COMMANDS = re.compile(r"\b(?:vssadmin|wmic|bcdedit|wevtutil|schtasks|reg(?:\.exe)? add|"
                            r"net(?:\.exe)? stop|icacls|taskkill|powershell|cmd(?:\.exe)?)\b", re.I)
+_ELF_STATED = re.compile(r"\b(?:file\s*type|type)\s*:?\s*ELF\b|\bELF (?:32|64)-bit (?:LSB|MSB)\b",
+                         re.I)
 _ELF_TEXT = re.compile(r"\bELF (?:32|64)-bit\b|/vmfs/|\besxcli\b|\bvim-cmd\b|/etc/|/bin/sh|"
                        r"\.so\b|\blinux\b", re.I)
 _ELF_STRING = re.compile(r"/vmfs/|/etc/|/bin/|/tmp/|/var/|esxcli|vim-cmd|\.so(?:\.\d+)?$", re.I)
@@ -77,7 +79,9 @@ def detect_target_type(strings: list[dict], artifact_text: str = "") -> dict:
         score("windows_pe", 2, "the artifact states the sample is a PE executable")
     elif _PE_TEXT.search(text):
         score("windows_pe", 1, "the artifact mentions Windows executables")
-    if _ELF_TEXT.search(text):
+    if _ELF_STATED.search(text):
+        score("linux_elf", 2, "the artifact states the sample is an ELF executable")
+    elif _ELF_TEXT.search(text):
         score("linux_elf", 1, "the artifact describes a Linux/ESXi binary")
     if _DOC_TEXT.search(text):
         score("document", 1, "the artifact mentions an Office document/macro")

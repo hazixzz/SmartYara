@@ -78,6 +78,28 @@ _WIN_PATH = re.compile(r"^(?:[A-Za-z]:\\|%[A-Za-z_]+%\\|\\\\)")
 _UNIX_PATH = re.compile(r"^/(?:[\w.-]+/)*[\w.-]+/?$")
 _API = re.compile(r"^(?:Nt|Zw|Rtl)?[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+(?:A|W|Ex|ExA|ExW)?$")
 
+# dotted code names (.NET / Java namespaces and types such as
+# System.Drawing.Bitmap): the last part is a Capitalised word, which a DNS
+# top-level domain written in a binary never is
+_CODE_NAME = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$")
+_CAPITALISED = re.compile(r"^[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*$")
+
+def is_code_name(value: str) -> bool:
+    v = (value or "").strip()
+    return bool(_CODE_NAME.match(v)) and bool(_CAPITALISED.match(v.rsplit(".", 1)[-1]))
+
+def is_version_number(value: str) -> bool:
+    """4.0.0.0, 16.10.0.0, 0.9.1.2: four numbers that look like an IP but are
+    a version (assembly/file versions end in .0, a host address doesn't;
+    no host address starts with 0 or has a part above 255)."""
+    v = (value or "").strip().split(":")[0]
+    parts = v.split(".")
+    if len(parts) != 4 or not all(p.isdigit() for p in parts):
+        return False
+    nums = [int(p) for p in parts]
+    return nums[-1] == 0 or nums[0] == 0 or any(n > 255 for n in nums) or \
+        any(len(p) > 1 and p.startswith("0") for p in parts)
+
 _TLD_EXTENSIONS = {"com", "zip", "sh", "py", "pl", "so", "bin", "cfg"}
 _DOS_COM_NAMES = {"command.com", "win.com", "mode.com", "more.com", "chcp.com",
                   "format.com", "tree.com", "diskcopy.com", "edit.com"}
@@ -100,7 +122,9 @@ def classify_string(value: str) -> str:
     if _URL.match(v):
         return "url"
     if _IP.match(v):
-        return "ip"
+        return "generic_text" if is_version_number(v) else "ip"
+    if is_code_name(v):
+        return "generic_text"
     if _REGISTRY.match(v):
         return "registry_key"
     if _MUTEX.match(v):

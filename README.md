@@ -462,6 +462,11 @@ Editing or restoring a rule re-runs the analysis (TI from the cache only).
   if a clean file has them. Private IPs are weak. Hashes are never rule strings
   (a file can't contain its own hash); they are threat-intel evidence for the
   family only.
+- **Not network IOCs:** dotted .NET/Java names (`System.Drawing.Bitmap`) are
+  not domains, and version numbers that look like IPs (`4.0.0.0`,
+  `16.10.0.0`) are not IPs (both found by the Phase 3D dataset test, where
+  they matched every .NET program). An artifact that states "File type: ELF"
+  targets Linux ELF, as "PE32 executable" targets Windows PE.
 - **GUIDs** are their own kind: medium, strong if TI-verified or the artifact
   says the GUID is a mutex.
 - **Brittle strings are dropped:** log lines with timestamps or PIDs, strings
