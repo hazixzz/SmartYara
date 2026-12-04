@@ -206,6 +206,26 @@ def _mean(vals):
     vals = [float(v) for v in vals if v not in (None, "")]
     return statistics.mean(vals) if vals else None
 
+def env1_gate_lines(rows: list[dict], configs: list[str], inputs: list[str]) -> list[str]:
+    """Rules Environment 1 FAILs can't be approved in the app. This table
+    shows the numbers for the rules an analyst could actually approve, next
+    to the ones Env1 blocks."""
+    L = ["## Effect of the Environment 1 gate (FAIL = approval blocked in the app)", "",
+         "| Input | Config | Rules Env1 lets through | Their macro recall | Their FP clean + other | "
+         "Rules Env1 blocks | Their FP clean + other |", "|---|---|---|---|---|---|---|"]
+    for inp in inputs:
+        for cfg_name in configs:
+            rs = [r for r in rows if r["input"] == inp and r["config"] == cfg_name]
+            if not rs:
+                continue
+            ok = [r for r in rs if r.get("env1_status") in ("pass", "warn")]
+            bad = [r for r in rs if r not in ok]
+            fp = lambda xs: (f"{sum(int(x['fp_clean'] or 0) for x in xs)} + "
+                             f"{sum(int(x['fp_other'] or 0) for x in xs)}")
+            L.append(f"| {inp} | {cfg_name} | {len(ok)}/{len(rs)} | "
+                     f"{_f(_mean(r['recall'] for r in ok))} | {fp(ok)} | {len(bad)} | {fp(bad)} |")
+    return L + [""]
+
 def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_recall) -> str:
     L = [f"# Labelled-dataset evaluation ({time.strftime('%Y-%m-%d %H:%M')})", "",
          f"Command: `{args_text}`  ", f"Models: Gemini `{main.GEMINI_MODEL}` (fallback "
@@ -288,7 +308,8 @@ def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_r
                  f"{sum(1 for v in ref_rows if (v['best_metrics']['recall'] or 0) >= min_recall)}"
                  f"/{len(ref_rows)} | {sum(v['best_metrics']['fp_clean'] for v in ref_rows)} | "
                  f"{sum(v['best_metrics']['fp_other'] for v in ref_rows)} | - | - |")
-    L += ["", "## Label-unconfirmed samples: included vs excluded", "",
+    L += [""] + env1_gate_lines(rows, configs, inputs)
+    L += ["## Label-unconfirmed samples: included vs excluded", "",
           "| Input | Config | Macro recall (all test samples) | Macro recall (label-confirmed "
           "only) | FP other families (all / confirmed only) |", "|---|---|---|---|---|"]
     for inp in inputs:

@@ -100,6 +100,17 @@ def is_version_number(value: str) -> bool:
     return nums[-1] == 0 or nums[0] == 0 or any(n > 255 for n in nums) or \
         any(len(p) > 1 and p.startswith("0") for p in parts)
 
+_PATH_FORBIDDEN = re.compile(r'[:|<>"?*]')
+
+def is_valid_windows_path(value: str) -> bool:
+    """After the drive / %VAR% / UNC prefix a Windows path can't contain
+    : | < > " ? * and needs at least one name with 2+ letters or digits."""
+    v = (value or "").strip()
+    if v.startswith("\\\\?\\"):
+        v = v[4:]
+    body = re.sub(r"^(?:[A-Za-z]:\\|%[A-Za-z_]+%\\|\\\\)", "", v)
+    return not _PATH_FORBIDDEN.search(body) and bool(re.search(r"[A-Za-z0-9]{2,}", body))
+
 _TLD_EXTENSIONS = {"com", "zip", "sh", "py", "pl", "so", "bin", "cfg"}
 _DOS_COM_NAMES = {"command.com", "win.com", "mode.com", "more.com", "chcp.com",
                   "format.com", "tree.com", "diskcopy.com", "edit.com"}
@@ -131,6 +142,8 @@ def classify_string(value: str) -> str:
         return "mutex"
     if any(c in low for c in COMMON_COMMANDS) and (" " in v or "/" in v):
         return "command_line"
+    if _WIN_PATH.match(v) and not is_valid_windows_path(v):
+        return "generic_text"      # e.g. X:\:`:d:h:l:|: byte tables in a binary
     if _WIN_PATH.match(v) or (_UNIX_PATH.match(v) and v.count("/") >= 2):
         return "file_path"
     if _EMAIL.match(v):

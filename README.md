@@ -465,7 +465,9 @@ Editing or restoring a rule re-runs the analysis (TI from the cache only).
 - **Not network IOCs:** dotted .NET/Java names (`System.Drawing.Bitmap`) are
   not domains, and version numbers that look like IPs (`4.0.0.0`,
   `16.10.0.0`) are not IPs (both found by the Phase 3D dataset test, where
-  they matched every .NET program). An artifact that states "File type: ELF"
+  they matched every .NET program). Byte tables such as `X:\:`:d:h:|:` are
+  not file paths (a Windows path can't contain `: | < > " ? *` after the
+  drive). An artifact that states "File type: ELF"
   targets Linux ELF, as "PE32 executable" targets Windows PE.
 - **GUIDs** are their own kind: medium, strong if TI-verified or the artifact
   says the GUID is a mutex.

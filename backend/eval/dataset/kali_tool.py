@@ -399,6 +399,7 @@ def cmd_scan(p: dict) -> dict:
 # ── strings of training samples ──────────────────────────────────────────────
 _WORDY = re.compile(r"[A-Za-z0-9 ._\-:/\\%@{}()\[\],=+#&'\"!?*$<>|;~^`]")
 _SAME_RUN = re.compile(r"(.)\1{4,}")
+_WORD = re.compile(r"[A-Za-z0-9]{3,}")      # at least one "word" (byte tables have none)
 _PLAIN_TOKEN = re.compile(r"^(?:[A-Z]?[a-z]+(?:[A-Z][a-z]+)*\d*|[A-Z]+\d*|[a-z]+\d*)$")
 _STRUCTURE = re.compile(r"[ ._\-:/\\@{%]")
 
@@ -409,7 +410,7 @@ def is_useful_string(s: str) -> bool:
     if len(s) < 6 or len(s) > MAX_STRING_LEN:
         return False
     letters = sum(c.isalpha() for c in s)
-    if letters < 4 or _SAME_RUN.search(s):
+    if letters < 4 or _SAME_RUN.search(s) or not _WORD.search(s):
         return False
     if sum(1 for c in s if _WORDY.match(c)) / len(s) < 0.95:
         return False

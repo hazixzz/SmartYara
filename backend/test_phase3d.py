@@ -209,6 +209,15 @@ def test_dotnet_names_and_version_numbers_are_not_network_iocs():
                     ("api.ip.sb", "domain")):
         assert classify_string(v) == kind, (v, classify_string(v))
 
+def test_byte_tables_are_not_paths_or_useful_strings():
+    from intel.classify import classify_string
+    for junk in ("X:\\:`:d:h:l:p:t:x:|:", "T:\\:d:l:t:|:"):
+        assert classify_string(junk) == "generic_text", junk
+        assert not kt.is_useful_string(junk), junk
+    for path in ("C:\\Windows\\System32\\taskkill.exe", "%APPDATA%\\remcos\\logs.dat",
+                 "\\\\tsclient\\share", "\\\\?\\C:\\Users\\Public\\x.exe"):
+        assert classify_string(path) == "file_path", path
+
 def test_stated_elf_type_decides_the_target():
     from intel.filetype import detect_target_type
     text = "Suspected family: X\nFile type: ELF 32-bit LSB executable (3)\n"
