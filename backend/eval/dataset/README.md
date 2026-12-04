@@ -54,7 +54,8 @@ ABUSECH_AUTH_KEY=...            # already there (threat intel); used for the dow
 # optional
 DATASET_FAMILIES=LockBit,AgentTesla,RedLineStealer,Remcos,AsyncRAT,Formbook,Mirai
 DATASET_MIN_RECALL=0.7
-DATASET_TRAIN_MODE=k              # or clusters (see the recall experiment)
+DATASET_TRAIN_MODE=clusters       # default; or k (see the final comparison)
+DATASET_TRAIN_K=5                 # default 5 for clusters, 3 for k
 KALI_DATASET_DIR=/opt/smartyara-dataset
 TI_ENRICH=false                   # suggested family IOCs (see below)
 ```
@@ -117,7 +118,9 @@ own user:
 7. **Optional real reports (Option A).** Put a real report in
    `reports/<family>.txt`. It is evaluated as input `report`, next to
    `train`.
-8. **Evaluate.** Run `python eval/dataset/run_dataset_eval.py [--configs ...] [--repeat 3] [--train-mode clusters]`.
+8. **Evaluate.** Run `python eval/dataset/run_dataset_eval.py [--configs ...] [--repeat 3] [--train-mode clusters|k]`.
+   The default is clusters: one rule per variant cluster of a 5-sample
+   training pool (see the final comparison).
    - It generates every rule with the normal pipeline (threat intel, tiers,
      diversity, Environment 1) at temperature 0.
    - It scans all the rules on Kali at once.
@@ -264,16 +267,57 @@ Results (raw = effective here; every variant had 0 false positives):
   single-sample clusters cover the variants the shared strings miss. All
   of it is at 0 false positives on 1,500 clean files and 120 other-family
   samples.
-- **The option:** `build_dataset.py --artifacts --train-mode clusters` and
-  `run_dataset_eval.py --train-mode clusters`, or `DATASET_TRAIN_MODE=clusters`.
-  The default stays `k`. The gain rests on two families and 15 test samples
-  each, so the default stays until repeated runs confirm it.
+- **The option:** `--train-mode clusters|k` on `build_dataset.py` and
+  `run_dataset_eval.py`, or `DATASET_TRAIN_MODE`. After the final
+  comparison below, **clusters is the default**.
 - **A finding along the way:** `https://tox.chat/download.html` (a public
   messenger download page that many ransom notes point to) is linked by OTX
   to 9 unrelated families. It made Environment 1 fail the LockBit rules as
   "linked to another family". Threat intel now treats an IOC linked to ≥3
   distinct families as shared infrastructure (`malicious_unattributed`),
   not as evidence for another family.
+
+## Final like-for-like comparison (`final_comparison.py`) and the default
+
+The comparison covers the same 4 families and the **same 15 test samples
+per family** as the recall experiment.
+- Gemini K=3 and Gemini clusters each ran 3 times at temperature 0. The
+  strings artifacts were built once; only rule generation repeats.
+- The YARA-Forge reference was re-scored on exactly those samples, both all
+  family rules together and the best single rule (chosen on the training
+  pool).
+- Numbers are effective. Gemini cells show the mean and, when runs differ,
+  the min–max. FPR clean is over 1,500 clean files and FPR other over 120
+  other-family samples; both were 0.00% for every variant.
+
+| Family (test / confirmed) | Gemini K=3 | Gemini clusters | Reference, all rules | Reference, best rule |
+|---|---|---|---|---|
+| LockBit (15 / 3) | 11% (7–13%); confirmed 56% | 11% (7–13%); confirmed 56% | 20%; confirmed 100% | 13%; confirmed 67% |
+| RedLineStealer (15 / 0) | 0% | **33%** | 0% | 0% |
+| Remcos (15 / 3) | 7%; confirmed 33% | **20%; confirmed 100%** | 20%; confirmed 100% | 20%; confirmed 100% |
+| AsyncRAT (15 / 2) | 13%; confirmed 100% | 13%; confirmed 100% | 13%; confirmed 100% | 13%; confirmed 100% |
+| **4-family macro** | **8% (7–8%)** | **19% (18–20%)** | **13%** | **12%** |
+| Macro, label-confirmed only (3 families) | 63% | 85% | 100% (by construction) | 89% |
+| False positives, all runs | 0 | 0 | 0 | 0 |
+
+- **Precision** was 100% wherever a rule matched anything.
+- **Decision rule:** clusters becomes the default only if it beats K=3 in
+  **every** run with 0 false positives. Per run it scored 20% / 18% / 20%
+  vs 8% / 8% / 7%, with 0 false positives, so **`DATASET_TRAIN_MODE=clusters`
+  is now the default for the dataset evaluation**.
+- **Pool size:** in clusters mode the split uses a 5-sample training pool
+  (`DATASET_TRAIN_K`, default 5 for clusters and 3 for `k`), as in the
+  comparison.
+- **Normal uploads are not affected:** the app builds one rule from the
+  uploaded artifact as before.
+- **Clusters vs the reference:** clusters is also above the reference
+  (19% vs 13%). That comes from RedLineStealer, where the reference matches
+  none of the 15 test samples. On the other families the reference is equal
+  or better (LockBit 20% vs 11%).
+- **Re-scoring older runs:** `--from` re-scoring uses the current
+  `cache/split.json`. To re-score an older K=3 run with its original 17
+  test samples, run
+  `build_dataset.py --split --train-mode k` first.
 
 ## FP risk: estimated vs tested
 

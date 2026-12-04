@@ -682,9 +682,9 @@ def main_cli(argv=None):
     ap.add_argument("--recheck-env1", action="store_true",
                     help="with --from: re-run Environment 1 with the current benign corpus")
     ap.add_argument("--train-mode", choices=("k", "clusters"),
-                    default=os.getenv("DATASET_TRAIN_MODE", "k"),
-                    help="k (default): one rule from the K training samples; clusters: one rule "
-                         "per variant cluster of the training samples, scored together")
+                    default=dl.train_mode(),
+                    help="clusters (default): one rule per variant cluster of the training "
+                         "samples, scored together; k: one rule from the K training samples")
     args = ap.parse_args(argv)
     if args.repeat < 1:
         sys.exit("--repeat must be at least 1")

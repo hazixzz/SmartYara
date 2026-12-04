@@ -25,6 +25,23 @@ DEFAULT_FAMILIES = ["LockBit", "AgentTesla", "RedLineStealer", "Remcos", "AsyncR
                     "Formbook", "Mirai"]
 DEFAULT_PER_FAMILY = 20
 DEFAULT_TRAIN_K = 3
+# Dataset evaluation default (final 3D comparison, 3 runs: clusters beat K=3
+# in every run with 0 FP): one rule per variant cluster of a 5-sample pool.
+# Only the dataset evaluation uses this; normal uploads are unchanged.
+DEFAULT_TRAIN_MODE = "clusters"
+CLUSTER_TRAIN_K = 5
+
+def train_mode() -> str:
+    mode = os.getenv("DATASET_TRAIN_MODE", DEFAULT_TRAIN_MODE).strip().lower()
+    return mode if mode in ("k", "clusters") else DEFAULT_TRAIN_MODE
+
+def train_k(mode: Optional[str] = None) -> int:
+    """Training samples per family: DATASET_TRAIN_K, else 5 for clusters
+    (the pool the comparison clustered) and 3 for k."""
+    raw = os.getenv("DATASET_TRAIN_K", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return CLUSTER_TRAIN_K if (mode or train_mode()) == "clusters" else DEFAULT_TRAIN_K
 DEFAULT_SEED = 1337
 REFERENCE_NS = "ref"
 REFERENCE_RULES_REMOTE = "rules/yara-forge-core.yar"

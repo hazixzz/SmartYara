@@ -629,9 +629,13 @@ full procedure, the safety rules and how results are counted are in
     reference rule (counted as 0).
   - Results: Gemini 33% raw, 8% effective, vs 13% for the YARA-Forge
     reference over all 7 families.
-  - Clustering the training samples into variants (`--train-mode clusters`)
-    raised effective recall from 8% to 20% on the four families whose rules
-    pass Env1, still with 0 false positives.
+  - Clustering the training samples into variants raised effective recall
+    from 8% to 19% (18–20% over 3 runs) on the four families whose rules
+    pass Env1, with 0 false positives in every run. The reference scored 13%
+    on the same samples.
+  - Because clusters beat K=3 in every run, **`DATASET_TRAIN_MODE=clusters`
+    is the default for the dataset evaluation**. Normal uploads are not
+    affected.
   - Details are in the dataset README.
 
 ---
@@ -715,7 +719,8 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `KALI_DATASET_DIR` | `/opt/smartyara-dataset` | Dataset folder on Kali |
 | `DATASET_FAMILIES` | `LockBit,AgentTesla,RedLineStealer,Remcos,AsyncRAT,Formbook,Mirai` | Families downloaded and evaluated |
 | `DATASET_MIN_RECALL` | `0.7` | Recall needed to pass **Tested on labelled dataset** |
-| `DATASET_TRAIN_MODE` | `k` | Dataset evaluation: one rule from the K training samples (`k`) or one rule per variant cluster (`clusters`, better recall in the recall experiment) |
+| `DATASET_TRAIN_MODE` | `clusters` | Dataset evaluation only: one rule per variant cluster of the training samples (`clusters`, beat K=3 in every run of the final comparison) or one rule from all K training samples (`k`). Normal uploads are not affected |
+| `DATASET_TRAIN_K` | `5` (clusters) / `3` (k) | Training samples per family in the dataset split |
 | `TI_ENRICH` | `false` | Show extra ThreatFox IOCs for the target family as "suggested, not in the artifact" (never added to the rule; see `backend/eval/dataset/README.md` for why it is off) |
 | `GCP_NLP_API_KEY` | – | Google NLP; without it indicators come from regex |
 | `MAX_UPLOAD_MB` | `5` | Largest accepted upload |

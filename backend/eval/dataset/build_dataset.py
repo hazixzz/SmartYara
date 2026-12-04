@@ -337,14 +337,17 @@ def main(argv=None):
     ap.add_argument("--push-index", action="store_true",
                     help="replace Kali's index/windows with the current benign corpus")
     ap.add_argument("--split", action="store_true")
-    ap.add_argument("--k", type=int, default=dl.DEFAULT_TRAIN_K)
+    ap.add_argument("--k", type=int, default=None,
+                    help="training samples per family (default: DATASET_TRAIN_K, else 5 in "
+                         "clusters mode and 3 in k mode)")
     ap.add_argument("--seed", type=int, default=dl.DEFAULT_SEED)
     ap.add_argument("--artifacts", action="store_true")
     ap.add_argument("--min-samples", type=int, default=2)
     ap.add_argument("--train-mode", choices=("k", "clusters"),
-                    default=os.getenv("DATASET_TRAIN_MODE", "k"),
-                    help="k (default): one artifact from all K training samples; clusters: "
-                         "one artifact per variant cluster (Jaccard on string sets)")
+                    default=dl.train_mode(),
+                    help="clusters (default): one artifact per variant cluster of the "
+                         "training samples (Jaccard on string sets); k: one artifact from all "
+                         "K training samples")
     ap.add_argument("--cluster-threshold", type=float, default=0.25)
     ap.add_argument("--max-clusters", type=int, default=3)
     args = ap.parse_args(argv)
@@ -366,7 +369,7 @@ def main(argv=None):
     if args.label_check:
         label_check()
     if args.split:
-        split(args.k, args.seed)
+        split(args.k or dl.train_k(args.train_mode), args.seed)
     if args.artifacts:
         artifacts(families, args.min_samples, args.train_mode, args.cluster_threshold,
                   args.max_clusters)
