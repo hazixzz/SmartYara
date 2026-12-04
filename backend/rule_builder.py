@@ -1200,7 +1200,8 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
                 ("author", "SmartYARA"), ("date", date or datetime.now().strftime("%Y-%m-%d")),
                 ("generated_by", generated_by), ("threat_level", level),
                 ("malware_family", family or ""), ("target_type", ttype),
-                ("confidence", confidence), ("fp_risk", fp),
+                # code-set; "estimated" until a dataset/lab test measures it
+                ("confidence", confidence), ("fp_risk", f"{fp} (estimated)"),
                 ("mitre_attack", ", ".join(technique_ids)),
                 ("reference", " ".join(references[:5]))]
         lines = [f"rule {name}{' : ' + ' '.join(tags[:MAX_TAGS]) if tags else ''} {{",

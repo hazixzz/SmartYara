@@ -17,6 +17,7 @@ from rag import kb as rag_kb
 from intel import attack as attack_intel
 from intel.analyze import analyze_rule, resolve_family
 from intel.candidates import extract_candidates
+from intel import enrich
 from intel.classify import TI_KINDS, classify_string
 from intel.ti import TI_CACHE_SCHEMA, TIConfig, lookup_strings, providers_status
 from validation.benign_scan import BENIGN_CACHE_SCHEMA, BenignCorpus
@@ -237,6 +238,7 @@ YARA_RULE_MIGRATIONS = {
     "confidence":      "TEXT",                   # high | medium | low
     "fp_risk":         "TEXT",                   # low | medium | high
     "fp_risk_reason":  "TEXT",
+    "fp_risk_basis":   "TEXT DEFAULT 'estimated'",  # estimated (benign corpus) | tested (dataset/lab)
     "string_intel":    "TEXT",                   # JSON: per string kind/tier/TI/benign hits
     "benign_scan":     "TEXT",                   # JSON: scan result (+ tightening)
     "intel_status":    "TEXT",                   # complete | ti_pending
@@ -1002,11 +1004,16 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
     info["metrics"] = rule_builder.analyze_rule_text(rule_text, indicators, raw_text)
     return GenerationResult(rule_text, "template", info)
 
+_MODEL_ASSESSMENT_META = re.compile(r'^[ \t]*(?:confidence|fp_risk)[ \t]*=[^\n]*\n?', re.M | re.I)
+
 def _accept_raw_rule(text: str) -> tuple[str, Optional[str]]:
     """Raw-YARA path (STRUCTURED_OUTPUT=false): (rule text, problem or None)."""
     text = _clean_rule(text)
     if "rule " not in text or "condition:" not in text:
         return text, "output is not a YARA rule"
+    # confidence and FP risk are decided by code, never by the model
+    text = _MODEL_ASSESSMENT_META.sub("", text)
+    text = re.sub(r"\bmeta:\s*\n(\s*)(strings:|condition:)", r"\1\2", text)   # now-empty meta
     ok, msg = validate_yara(text)
     return text, None if ok else f"rule did not compile: {msg}"
 
@@ -1465,6 +1472,24 @@ def store_intel(conn, rule_id: int, intel: dict, tightening: Optional[dict] = No
          json.dumps({**intel["benign_scan"], "tightening": tightening}),
          json.dumps(intel["mitre"]), json.dumps(intel.get("observed") or []),
          "ti_pending" if intel.get("ti_pending") else "complete", utc_now(), rule_id))
+    apply_fp_risk_basis(conn, rule_id, intel)
+
+def apply_fp_risk_basis(conn, rule_id: int, intel: Optional[dict] = None):
+    """fp_risk is "estimated" (from the benign-corpus scan and the string
+    tiers) until a dataset or lab test of THIS rule text measures it; then it
+    is recalculated from the measured false-positive rates ("tested")."""
+    rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
+    ds = latest_dataset_test(conn, rule)
+    if ds and ds.get("metrics"):
+        level, reason = sample_scan.measured_fp_risk(ds["metrics"])
+        conn.execute("UPDATE yara_rules SET fp_risk=?, fp_risk_reason=?, fp_risk_basis='tested' "
+                     "WHERE id=?", (level, reason, rule_id))
+        if intel is not None:
+            intel.update(fp_risk=level, fp_risk_reason=reason, fp_risk_basis="tested")
+    else:
+        conn.execute("UPDATE yara_rules SET fp_risk_basis='estimated' WHERE id=?", (rule_id,))
+        if intel is not None:
+            intel["fp_risk_basis"] = "estimated"
 
 # ── Environment 1: static validation of a rule version (Phase 3A) ────────────
 def rule_hash(rule_text: str) -> str:
@@ -1698,6 +1723,9 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
         "confidence":  (validation["report"]["confidence"]["level"] if validation
                         else intel["confidence"] if intel else None),
         "fp_risk":     intel["fp_risk"] if intel else None,
+        "fp_risk_basis": intel.get("fp_risk_basis", "estimated") if intel else None,
+        "fp_risk_label": sample_scan.fp_risk_label(intel["fp_risk"],
+                                                   intel.get("fp_risk_basis")) if intel else None,
         "validation_status": validation["status"] if validation else None,
         "intel_status": ("ti_pending" if intel and intel.get("ti_pending") else "complete")
                         if intel else None,
@@ -1865,7 +1893,8 @@ def _approval_revoked(rule) -> Optional[dict]:
 def _rule_summary(conn, rule_id: int) -> dict:
     rule = conn.execute(
         "SELECT r.id, r.artifact_id, r.rule_text, r.is_valid, r.status, r.current_version, "
-        "r.generated_by, r.approved_at, u.username AS approved_by_name "
+        "r.generated_by, r.approved_at, r.fp_risk, r.fp_risk_basis, "
+        "u.username AS approved_by_name "
         "FROM yara_rules r LEFT JOIN users u ON u.id = r.approved_by WHERE r.id=?",
         (rule_id,)).fetchone()
     return dict(rule)
@@ -2116,6 +2145,7 @@ async def _validate_on_dataset(rule, request: Request, user, family: Optional[st
                    "environment": "dataset", "status": result["status"],
                    "family": result.get("dataset_family"), "recall": m.get("recall"),
                    "fp_clean": m.get("fp_clean"), "fp_other": m.get("fp_other")})
+    apply_fp_risk_basis(conn, rule["id"])
     conn.commit()
     conn.close()
     # Environment 1 again (cached threat intel), so the checklist row and the
@@ -2146,6 +2176,9 @@ def _intel_response(rule) -> dict:
         "target_type": rule["target_type"], "target_type_reason": rule["target_type_reason"],
         "confidence": rule["confidence"], "confidence_reason": rule["confidence_reason"],
         "fp_risk": rule["fp_risk"], "fp_risk_reason": rule["fp_risk_reason"],
+        "fp_risk_basis": rule["fp_risk_basis"] or "estimated",
+        "fp_risk_label": sample_scan.fp_risk_label(rule["fp_risk"], rule["fp_risk_basis"]),
+        "suggested_iocs": None,
         "strings": details.get("strings", []), "blocks": details.get("blocks", []),
         "mitre": load("attack_techniques", []), "mitre_notes": details.get("mitre_notes", []),
         "observed": load("observed_behaviours", []),
@@ -2158,11 +2191,17 @@ def _intel_response(rule) -> dict:
     }
 
 @app.get("/rules/{rule_id}/intel")
-def get_rule_intel(rule_id: int, user=Depends(get_current_user)):
+async def get_rule_intel(rule_id: int, user=Depends(get_current_user)):
     conn = get_db()
     rule = _owned_rule(conn, rule_id, user)
+    _, artifact_text = _rule_context(conn, rule_id) if enrich.enabled() else (None, "")
     conn.close()
-    return _intel_response(rule)
+    resp = _intel_response(rule)
+    # TI_ENRICH (default off): extra family IOCs, shown only, never added to the rule
+    resp["suggested_iocs"] = await enrich.family_suggestions(
+        rule["target_family"], artifact_text, key=TI_CONFIG.abusech_key,
+        timeout=TI_CONFIG.timeout)
+    return resp
 
 @app.post("/rules/{rule_id}/intel/refresh")
 @limiter.limit(lambda: INTEL_REFRESH_RATE_LIMIT, key_func=user_rate_key)
@@ -2182,6 +2221,16 @@ async def refresh_intel(rule_id: int, request: Request, user=Depends(get_current
     rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
     conn.close()
     return _intel_response(rule)
+
+_FP_META = re.compile(r'^(\s*fp_risk\s*=\s*)"[^"\n]*"', re.M)
+
+def export_meta(rule_text: str, rule) -> str:
+    """The exported text says how its FP risk was measured: after a dataset
+    or lab test of this exact text, meta fp_risk becomes e.g. "low (tested)"."""
+    if (rule["fp_risk_basis"] or "estimated") != "tested" or not rule["fp_risk"]:
+        return rule_text
+    label = sample_scan.fp_risk_label(rule["fp_risk"], "tested")
+    return _FP_META.sub(lambda m: f'{m.group(1)}"{label}"', rule_text)
 
 @app.get("/rules/{rule_id}/export")
 def export_rule(rule_id: int, request: Request, user=Depends(get_current_user)):
@@ -2203,7 +2252,7 @@ def export_rule(rule_id: int, request: Request, user=Depends(get_current_user)):
               f"// Approved by: {rule['approved_by_name']} at {rule['approved_at']} UTC\n"
               f"// Generated by: {rule['generated_by'] or 'unknown'}\n"
               f"// Exported: {utc_now()} UTC\n\n")
-    return Response(content=header + rule["rule_text"] + "\n",
+    return Response(content=header + export_meta(rule["rule_text"], rule) + "\n",
                     media_type="text/plain; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{name}.yar"'})
 

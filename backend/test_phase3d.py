@@ -519,6 +519,244 @@ def test_stale_dataset_result_is_ignored_after_an_edit():
     assert v["dataset"] is None
     assert next(x for x in v["checklist"] if x["id"] == "dataset")["status"] == "warn"
 
+# ── Phase 3D follow-ups ──────────────────────────────────────────────────────
+def _rde():
+    sys.path.insert(0, os.path.join(BACKEND, "eval"))
+    import run_dataset_eval as rde
+    return rde
+
+def test_effective_recall_counts_a_blocked_rule_as_zero():
+    rde = _rde()
+    ok = {"family": "A", "compiled": True, "env1_status": "warn", "n_test": 10, "tp": 6,
+          "recall": 0.6, "precision": 1.0, "fp_clean": 0, "fp_other": 0}
+    blocked = dict(ok, env1_status="fail", tp=9, recall=0.9, precision=0.2, fp_clean=40,
+                   fp_other=12)
+    broken = dict(ok, compiled="False")
+    assert rde.effective(ok) == {"blocked": False, "eff_tp": 6, "eff_recall": 0.6,
+                                 "eff_precision": 1.0, "eff_fp_clean": 0, "eff_fp_other": 0}
+    e = rde.effective(blocked)
+    assert e["blocked"] and e["eff_tp"] == 0 and e["eff_recall"] == 0.0
+    assert e["eff_fp_clean"] == 0 and e["eff_fp_other"] == 0 and e["eff_precision"] is None
+    assert rde.effective(broken)["blocked"]
+
+def test_macro_average_uses_the_same_families_for_every_row():
+    rde = _rde()
+    rows = [{"family": "A", "recall": 0.6, "precision": 1.0},
+            {"family": "A", "recall": 0.4, "precision": None},      # two runs of A
+            {"family": "B", "recall": 0.9, "precision": 0.5}]       # C has no rule
+    rec, n = rde.macro(rows, ["A", "B", "C"], "recall")
+    assert n == 3 and abs(rec - (0.5 + 0.9 + 0.0) / 3) < 1e-9       # C counts as 0
+    pre, n = rde.macro(rows, ["A", "B", "C"], "precision", missing=None)
+    assert n == 2 and abs(pre - 0.75) < 1e-9                         # undefined is left out
+    ref = [{"family": "A", "recall": 0.5}]                           # reference: same families
+    assert abs(rde.macro(ref, ["A", "B", "C"], "recall")[0] - 0.5 / 3) < 1e-9
+
+def _fake_pe(clr: bool, body: bytes = b"") -> bytes:
+    pe = bytearray(512)
+    pe[0:2] = b"MZ"
+    pe[0x3C:0x40] = (0x80).to_bytes(4, "little")
+    pe[0x80:0x84] = b"PE\0\0"
+    opt = 0x80 + 24
+    pe[opt:opt + 2] = (0x10B).to_bytes(2, "little")
+    if clr:
+        clr_at = opt + 96 + 14 * 8
+        pe[clr_at:clr_at + 4] = (0x2008).to_bytes(4, "little")
+    return bytes(pe) + body
+
+def test_dotnet_benign_files_never_overlap_the_evaluation_clean_set():
+    sys.path.insert(0, os.path.join(BACKEND, "eval"))
+    import hashlib, make_benign_corpus as mbc
+    win = tempfile.mkdtemp()
+    gac = os.path.join(win, "Microsoft.NET", "assembly", "GAC_MSIL", "X")
+    os.makedirs(gac)
+    files = {"a.dll": _fake_pe(True, b"a"), "b.dll": _fake_pe(True, b"b"),
+             "native.dll": _fake_pe(False, b"n"), "c.dll": _fake_pe(True, b"c")}
+    for n, d in files.items():
+        with open(os.path.join(gac, n), "wb") as f:
+            f.write(d)
+    assert mbc.is_dotnet(os.path.join(gac, "a.dll")) and not mbc.is_dotnet(
+        os.path.join(gac, "native.dll"))
+    corpus = tempfile.mkdtemp()
+    with open(os.path.join(corpus, "manifest.json"), "w") as f:
+        json.dump({"files": []}, f)
+    in_eval = hashlib.sha256(files["b.dll"]).hexdigest()
+    r = mbc.add_dotnet(corpus, 10, {in_eval}, seed=1, windir=win)
+    names = sorted(m["name"] for m in json.load(open(os.path.join(corpus, "manifest.json")))["files"])
+    assert names == ["a.dll", "c.dll"] and r["skipped_in_eval_set"] == 1
+    hashes = {m["sha256"] for m in json.load(open(os.path.join(corpus, "manifest.json")))["files"]}
+    assert in_eval not in hashes and len(hashes) == 2
+
+def test_jaccard_clustering_is_deterministic_and_keeps_train_and_test_apart():
+    ids = ["s1", "s2", "s3", "s4", "s5"]
+    sets = [{"a", "b", "c", "d"}, {"a", "b", "c", "e"}, {"x", "y", "z"}, {"x", "y", "w"},
+            {"q"}]
+    one = dl.cluster_samples(ids, sets, threshold=0.25, max_clusters=3)
+    two = dl.cluster_samples(list(reversed(ids)), list(reversed(sets)), 0.25, 3)
+    assert one == two == [["s1", "s2"], ["s3", "s4"], ["s5"]]
+    assert dl.cluster_samples(ids, sets, 0.25, 2) in ([["s1", "s2", "s5"], ["s3", "s4"]],
+                                                      [["s3", "s4", "s5"], ["s1", "s2"]],
+                                                      [["s1", "s2", "s3", "s4"], ["s5"]])
+    assert len(dl.cluster_samples(ids, sets, 0.25, 2)) == 2
+    assert abs(dl.jaccard({"a", "b"}, {"b", "c"}) - 1 / 3) < 1e-9
+    es = dl.experiment_split(MANIFEST, "FamA", 5, seed=7)
+    assert len(es["pool"]) == 5 and not set(es["pool"]) & set(es["test"])
+    assert set(es["pool"]) | set(es["test"]) == {r["sha256"] for r in MANIFEST
+                                                 if r["family"] == "FamA"}
+    k3 = dl.split_samples(MANIFEST, k=3, seed=7)["FamA"]["train"]
+    assert sorted(es["pool"][:3]) == k3            # the K=3 set is part of the K=5 pool
+
+def test_cluster_rules_are_scored_as_one_detector():
+    rde = _rde()
+    base = {"family": "FamA", "input": "train", "config": "g", "run": 1, "compiled": True,
+            "generated_by": "x", "rule_text": "rule a { condition: true }",
+            "target_family": "FamA", "target_type": "windows_pe"}
+    rows = [dict(base, cluster=1, _ns="g1", _main="C1", env1_status="warn",
+                 rule_file="c1.yar", artifact="FamA_train_c1.txt"),
+            dict(base, cluster=2, _ns="g2", _main="C2", env1_status="warn",
+                 rule_file="c2.yar", artifact="FamA_train_c2.txt"),
+            dict(base, cluster=3, _ns="g3", _main="C3", env1_status="fail",
+                 rule_file="c3.yar", artifact="FamA_train_c3.txt")]
+    hits = [H("family:FamA", "a1", "C1", ns="g1"), H("family:FamA", "a2", "C2", ns="g2"),
+            H("family:FamA", "a1", "C2", ns="g2"), H("family:FamA", "a3", "C3", ns="g3"),
+            H("clean:windows", "x.dll", "C3", ns="g3")]
+    merged = rde.merge_clusters(rows, hits, {"FamA": ["a1", "a2", "a3", "a4"]},
+                                lambda fam: ["b1"], 100)
+    assert len(merged) == 1
+    m = merged[0]
+    assert (m["tp"], m["recall"], m["fp_clean"]) == (3, 0.75, 1)        # raw: all three rules
+    assert (m["eff_tp"], m["eff_recall"], m["eff_fp_clean"]) == (2, 0.5, 0)   # c3 is blocked
+    assert m["env1_status"] == "warn" and "1 of 3" in m["env1_fails"]
+
+def test_ioc_linked_to_many_families_is_shared_not_another_family():
+    from intel import ti
+    def found(*fams):
+        return {"otx": {"status": "found", "families": list(fams), "reference": None,
+                        "detail": "pulses"}}
+    many = ti.verdict_for("url", found("GandCrab", "Cobalt Strike", "Keylogger", "Tulach"),
+                          "LockBit")
+    assert many["verdict"] == "malicious_unattributed" and "shared" in many["notes"][-1]
+    one = ti.verdict_for("domain", found("Emotet"), "LockBit")
+    assert one["verdict"] == "verified_other_family"
+    mine = ti.verdict_for("url", found("LockBit", "GandCrab", "Cobalt Strike"), "LockBit 2.0")
+    assert mine["verdict"] == "verified_family"
+
+def test_fpr_is_part_of_the_metrics():
+    hits = [H("clean:windows", "x.dll", "Main"), H("clean:linux", "y.so", "Main"),
+            H("family:B", "b0", "Main")]
+    m = sample_scan.compute_metrics(hits, positives=["a1"], others=["b0", "b1", "b2", "b3"],
+                                    n_clean=1000, ns="g0")
+    assert m["fpr_clean"] == 0.002 and m["fpr_other"] == 0.25
+    assert sample_scan.compute_metrics([], positives=["a"], others=[], n_clean=0)["fpr_clean"] is None
+    st, why = sample_scan.dataset_status({**m, "recall": 0.0, "tp": 0}, "A")
+    assert "FPR 0.20% clean, 25.00% other" in why
+
+def test_measured_fp_risk_levels():
+    base = {"n_clean": 1500, "n_other": 120, "fp_clean": 0, "fp_other": 0, "fpr_clean": 0.0,
+            "fpr_other": 0.0}
+    assert sample_scan.measured_fp_risk(base)[0] == "low"
+    assert sample_scan.measured_fp_risk({**base, "n_clean": 150})[0] == "medium"
+    assert sample_scan.measured_fp_risk({**base, "fp_other": 2, "fpr_other": 0.0167})[0] == "medium"
+    level, why = sample_scan.measured_fp_risk({**base, "fp_clean": 1, "fpr_clean": 0.00067})
+    assert level == "high" and "1 of 1500 clean files (0.07%)" in why
+    assert sample_scan.fp_risk_label("low", None) == "low (estimated)"
+
+def test_fp_risk_is_estimated_until_a_dataset_run_then_tested():
+    rid = new_rule()
+    intel = client.get(f"/rules/{rid}/intel", headers=A).json()
+    assert intel["fp_risk_basis"] == "estimated"
+    assert intel["fp_risk_label"] == f"{intel['fp_risk']} (estimated)"
+    text = client.get(f"/rules/{rid}/versions/1", headers=A).json()["rule_text"]
+    assert f'fp_risk = "{intel["fp_risk"]} (estimated)"' in text
+    saved = patched(FakeKali(rule_name_of(rid)))           # 150 clean files, 0 FP
+    try:
+        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=ZxLoader", headers=A)
+    finally:
+        restore(saved)
+    assert r.status_code == 200, r.text
+    m = r.json()["dataset"]["metrics"]
+    assert m["fpr_clean"] == 0.0 and m["fpr_other"] == 0.0 and m["n_clean"] == 150
+    intel = client.get(f"/rules/{rid}/intel", headers=A).json()
+    assert intel["fp_risk_basis"] == "tested" and intel["fp_risk"] == "medium"
+    assert "fewer than 1000 clean files" in intel["fp_risk_reason"]
+    # approve and export: meta says how it was measured
+    just = {x["id"]: "Checked by hand; acceptable." for x in
+            client.get(f"/rules/{rid}/validation", headers=A).json()["checklist"]
+            if x["status"] == "warn"}
+    assert client.post(f"/rules/{rid}/approve", headers=A,
+                       json={"reviewed": True, "justifications": just}).status_code == 200
+    exported = client.get(f"/rules/{rid}/export", headers=A).text
+    assert 'fp_risk = "medium (tested)"' in exported and "(estimated)" not in exported
+    # a new edit makes it estimated again (the test was of the old text)
+    text = client.get(f"/rules/{rid}/versions/1", headers=A).json()["rule_text"]
+    client.put(f"/rules/{rid}", headers=A,
+               json={"rule_text": text.replace("and 2 of them", "and 3 of them")})
+    assert client.get(f"/rules/{rid}/intel", headers=A).json()["fp_risk_basis"] == "estimated"
+
+def test_model_supplied_confidence_and_fp_risk_are_ignored():
+    class Liar:
+        async def __call__(self, model, system, prompt, schema=None):
+            return json.dumps({
+                "rule_name": "ZxLoader_Injector", "description": "test loader",
+                "threat_level": "high", "rationale": "trust me", "target_family": "",
+                "confidence": "high", "fp_risk": "none",
+                "condition": {"type": "n_of", "n": 2},
+                "strings": [{"id": "a", "kind": "text", "value": "loader_zx81.exe"},
+                            {"id": "b", "kind": "text", "value": "Global\\ZxMutex_9917"},
+                            {"id": "c", "kind": "text", "value": "zx-c2-update.top"}]}), ""
+    saved = main._call_ollama
+    main._call_ollama = Liar()
+    try:
+        up = client.post("/artifacts/upload", headers=A,
+                         files={"file": ("report.txt", ARTIFACT.encode())}).json()
+    finally:
+        main._call_ollama = saved
+    text = client.get(f"/rules/{up['rule_id']}/versions/1", headers=A).json()["rule_text"]
+    assert 'confidence = "high"' not in text and 'fp_risk = "none"' not in text
+    assert up["confidence"] in ("medium", "low") and up["fp_risk"] in ("low", "medium", "high")
+    assert up["fp_risk_label"].endswith("(estimated)")
+    # raw (non-structured) path: the model's own meta lines are removed
+    raw = ('rule Raw_Test {\n meta:\n  confidence = "high"\n  fp_risk = "none"\n'
+           '  author = "x"\n strings:\n  $a = "loader_zx81.exe"\n condition:\n  $a\n}')
+    cleaned, problem = main._accept_raw_rule(raw)
+    assert problem is None and "confidence" not in cleaned and "fp_risk" not in cleaned
+    only = 'rule Raw_Two {\n meta:\n  confidence = "high"\n strings:\n  $a = "abcdef"\n condition:\n  $a\n}'
+    cleaned, problem = main._accept_raw_rule(only)
+    assert problem is None and "meta:" not in cleaned
+
+def test_ti_enrichment_is_off_by_default_and_never_changes_the_rule():
+    from intel import enrich
+    assert os.getenv("TI_ENRICH") is None and not enrich.enabled()
+    calls = []
+    async def fake_fetch(family, key, limit, timeout):
+        calls.append(family)
+        return [{"id": 1, "ioc": "zx-c2-update.top", "ioc_type": "domain"},      # in artifact
+                {"id": 2, "ioc": "203.0.113.9:8443", "ioc_type": "ip:port"},
+                {"id": 3, "ioc": "new-zx-panel.top", "ioc_type": "domain"}]
+    saved = (enrich._threatfox, main.TI_CONFIG.abusech_key)
+    enrich._threatfox, main.TI_CONFIG.abusech_key = fake_fetch, "test-key"
+    enrich._cache.clear()
+    try:
+        rid = new_rule()
+        conn = sqlite3.connect(main.DB_PATH)
+        conn.execute("UPDATE yara_rules SET target_family='ZxLoader' WHERE id=?", (rid,))
+        conn.commit()
+        conn.close()
+        before = client.get(f"/rules/{rid}/versions", headers=A).json()
+        off = client.get(f"/rules/{rid}/intel", headers=A).json()["suggested_iocs"]
+        assert off["enabled"] is False and off["suggestions"] == [] and calls == []
+        os.environ["TI_ENRICH"] = "true"
+        on = client.get(f"/rules/{rid}/intel", headers=A).json()["suggested_iocs"]
+        assert calls == ["ZxLoader"] and on["enabled"] is True
+        assert [s["value"] for s in on["suggestions"]] == ["203.0.113.9:8443", "new-zx-panel.top"]
+        assert all(s["status"] == "suggested, not in the artifact" for s in on["suggestions"])
+        assert client.get(f"/rules/{rid}/versions", headers=A).json() == before  # rule unchanged
+        rule = client.get(f"/rules/{rid}/versions/1", headers=A).json()["rule_text"]
+        assert "new-zx-panel.top" not in rule and "203.0.113.9" not in rule
+    finally:
+        os.environ.pop("TI_ENRICH", None)
+        enrich._threatfox, main.TI_CONFIG.abusech_key = saved
+        enrich._cache.clear()
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items(), key=lambda kv: kv[0])
              if n.startswith("test_") and callable(f)]
