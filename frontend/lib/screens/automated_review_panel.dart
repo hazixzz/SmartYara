@@ -27,6 +27,9 @@ class AutomatedReviewPanel extends StatelessWidget {
   final String ruleText;
   final bool revalidating;
   final VoidCallback onRevalidate;
+  // Phase 3D: test on the labelled dataset in the Kali lab (null = hidden)
+  final bool datasetTesting;
+  final VoidCallback? onDatasetTest;
 
   const AutomatedReviewPanel({
     super.key,
@@ -34,6 +37,8 @@ class AutomatedReviewPanel extends StatelessWidget {
     required this.ruleText,
     required this.revalidating,
     required this.onRevalidate,
+    this.datasetTesting = false,
+    this.onDatasetTest,
   });
 
   static List<Map<String, dynamic>> maps(dynamic list) =>
@@ -69,6 +74,16 @@ class AutomatedReviewPanel extends StatelessWidget {
             const SizedBox(width: 10),
             if (v != null) _statusChip(v['status'] as String?),
             const Spacer(),
+            if (onDatasetTest != null)
+              TextButton.icon(
+                onPressed: (datasetTesting || revalidating) ? null : onDatasetTest,
+                icon: datasetTesting
+                    ? const SizedBox(
+                        width: 12, height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: _cyan))
+                    : const Icon(Icons.biotech_outlined, size: 16, color: _cyan),
+                label: const Text('Test on dataset', style: TextStyle(color: _cyan)),
+              ),
             TextButton.icon(
               onPressed: revalidating ? null : onRevalidate,
               icon: revalidating
@@ -100,6 +115,10 @@ class AutomatedReviewPanel extends StatelessWidget {
               ),
             const SizedBox(height: 10),
             _confidenceLine(confidence),
+            if (v['dataset'] != null) ...[
+              const SizedBox(height: 10),
+              _datasetBox(Map<String, dynamic>.from(v['dataset'])),
+            ],
             const SizedBox(height: 10),
             ...rows.map(_row),
             if (rules.length > 1) ...[
@@ -123,6 +142,56 @@ class AutomatedReviewPanel extends StatelessWidget {
             style: TextStyle(
                 color: statusColor(status), fontSize: 11, fontWeight: FontWeight.bold)),
       );
+
+  // The latest labelled-dataset test of this exact rule text (Kali lab).
+  Widget _datasetBox(Map<String, dynamic> d) {
+    final m = Map<String, dynamic>.from(d['metrics'] ?? {});
+    String pct(dynamic x) => x == null ? '-' : '${((x as num) * 100).round()}%';
+    final conf = d['confirmed_only'] == null
+        ? null
+        : Map<String, dynamic>.from(d['confirmed_only']);
+    final status = d['status'] as String?;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Colors.black26,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: statusColor(status).withValues(alpha: 0.4)),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Icon(statusIcon(status), color: statusColor(status), size: 16),
+          const SizedBox(width: 6),
+          Text('Labelled dataset: ${d['dataset_family'] ?? d['family'] ?? 'no family'}',
+              style: const TextStyle(
+                  color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+          const Spacer(),
+          Text('${d['created'] ?? ''} UTC',
+              style: const TextStyle(color: Colors.white38, fontSize: 11)),
+        ]),
+        const SizedBox(height: 6),
+        if (m.isNotEmpty)
+          Wrap(spacing: 14, runSpacing: 4, children: [
+            _metric('Recall', '${pct(m['recall'])} (${m['tp']}/${m['n_positive']})'),
+            _metric('Precision', pct(m['precision'])),
+            _metric('FP clean', '${m['fp_clean']} of ${m['n_clean']}'),
+            _metric('FP other families', '${m['fp_other']} of ${m['n_other']}'),
+            if (conf != null && conf['recall'] != null)
+              _metric('Recall (label-confirmed)',
+                  '${pct(conf['recall'])} (${conf['tp']}/${conf['n_positive']})'),
+          ]),
+        const SizedBox(height: 4),
+        Text('${d['reason'] ?? ''}',
+            style: TextStyle(color: statusColor(status).withValues(alpha: 0.85), fontSize: 11)),
+      ]),
+    );
+  }
+
+  Widget _metric(String label, String value) => Text.rich(TextSpan(children: [
+        TextSpan(text: '$label: ', style: const TextStyle(color: Colors.white54, fontSize: 11)),
+        TextSpan(text: value, style: const TextStyle(color: Colors.white, fontSize: 11)),
+      ]));
 
   Widget _confidenceLine(Map<String, dynamic> c) {
     final level = c['level'] as String?;

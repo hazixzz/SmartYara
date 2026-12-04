@@ -49,6 +49,7 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   bool _exporting = false;
   Map<String, dynamic>? _intel;   // strength analysis (GET /rules/{id}/intel)
   bool _refreshingIntel = false;
+  bool _datasetTesting = false;
 
   bool get _dirty => _editor.text != _savedText;
   bool get _isValid => _rule?['is_valid'] == 1 || _rule?['is_valid'] == true;
@@ -159,6 +160,28 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
       if (mounted) _snack('$e', error: true);
     } finally {
       if (mounted) setState(() => _revalidating = false);
+    }
+  }
+
+  // Scans the saved rule in the Kali lab against the labelled dataset; the
+  // server then re-runs Environment 1 (new checklist row and confidence).
+  Future<void> _testOnDataset() async {
+    setState(() => _datasetTesting = true);
+    try {
+      final v = await ApiService.validateRuleOnDataset(_ruleId);
+      if (!mounted) return;
+      setState(() {
+        _validation = v;
+        _reviewed = false;   // new results: review them again
+      });
+      final d = v['dataset'] as Map<String, dynamic>?;
+      _snack('Dataset test ${'${d?['status'] ?? '?'}'.toUpperCase()}: ${d?['reason'] ?? ''}',
+          error: d?['status'] == 'fail');
+      _loadIntel();
+    } catch (e) {
+      if (mounted) _snack('$e', error: true);
+    } finally {
+      if (mounted) setState(() => _datasetTesting = false);
     }
   }
 
@@ -354,6 +377,8 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
                   ruleText: _savedText,
                   revalidating: _revalidating,
                   onRevalidate: _revalidate,
+                  datasetTesting: _datasetTesting,
+                  onDatasetTest: (_isValid && !_dirty) ? _testOnDataset : null,
                 ),
                 const SizedBox(height: 20),
                 if (_intel != null) ...[

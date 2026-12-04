@@ -215,6 +215,20 @@ class ApiService {
     throw _error(response, 'Failed to re-validate the rule');
   }
 
+  // Scans the rule in the Kali lab against the labelled dataset (the family's
+  // samples, other families and clean files), then re-runs Environment 1.
+  // 503 when the lab VM is unreachable (the message says what to check).
+  static Future<Map<String, dynamic>> validateRuleOnDataset(int ruleId,
+      {String? family}) async {
+    final query = {'environment': 'dataset', if (family != null && family.isNotEmpty) 'family': family};
+    final response = await http.post(
+      Uri.parse('$baseUrl/rules/$ruleId/validate').replace(queryParameters: query),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode == 200) return jsonDecode(response.body);
+    throw _error(response, 'Failed to test the rule on the labelled dataset');
+  }
+
   // Strength analysis of a rule: strings (kind, tier, threat-intel verdict,
   // benign hits), target family/type, ATT&CK mapping, FP risk, benign scan.
   static Future<Map<String, dynamic>> getRuleIntel(int ruleId) async {
