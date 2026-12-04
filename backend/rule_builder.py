@@ -853,7 +853,8 @@ def string_modifiers(s: dict, target_type: str, artifact_text: str) -> list[str]
     if s.get("string_type", "text") != "text":
         return list(s.get("modifiers") or [])
     mods = []
-    if target_type in ("windows_pe", NOTE_GUARD_TYPE):
+    if target_type in ("windows_pe", NOTE_GUARD_TYPE, "unknown", "", None):
+        # unknown target: it may well be a Windows file, and "wide" costs little
         hint = encoding_hint(s["value"], artifact_text)
         mods += [hint] if hint else ["ascii", "wide"]
     if s["kind"] in NOCASE_KINDS:
@@ -874,6 +875,79 @@ def versioned_family(name: Optional[str], artifact_text: str) -> Optional[str]:
 def _candidate_literal(value: str) -> str:
     return f'"{escape_yara_text(value)}"'
 
+RULE_MAX_PER_KIND = int(os.getenv("RULE_MAX_PER_KIND", "2"))
+RULE_TARGET_KINDS = 3   # aim for at least this many kinds when the artifact has them
+
+def _pick_rank(s: dict) -> tuple:
+    """Best first: tier, TI-verified for the family, the model's own, clean, longer."""
+    return (TIER_ORDER[s["tier"]],
+            0 if (s.get("ti") or {}).get("verdict") == "verified_family" else 1,
+            0 if s.get("source") == "model" else 1,
+            s.get("benign_hits") or 0, -len(s["value"]))
+
+def select_diverse(model: list[dict], spare: list[dict], *, min_sm: int, max_strings: int,
+                   per_kind: int = RULE_MAX_PER_KIND,
+                   target_kinds: int = RULE_TARGET_KINDS) -> tuple[list[dict], dict]:
+    """Choose strings across different kinds (so one changed kind of IOC, e.g.
+    new onion addresses, doesn't break the rule):
+    1. the model's strong/medium strings, at most `per_kind` of each kind;
+    2. every strong candidate whose kind still has room, and the best
+       strong/medium candidate of each kind not used yet (an unused kind always
+       beats a 3rd string of a used kind);
+    3. top up to `min_sm` strong/medium strings, still within the kind cap;
+    4. the model's weak strings, within the kind cap.
+    Onion addresses are one kind whether written as a URL or a host, and a
+    network IOC that contains (or is part of) a chosen one is the same IOC,
+    so it is left out. Never more than `max_strings`. Returns (chosen, {id(s): reason}
+    for the strings left out by the kind cap or as duplicates)."""
+    chosen, count, left_out = [], {}, {}
+    def kind_of(s):
+        return "onion" if ".onion" in s["value"].lower() else s["kind"]
+    def room(s):
+        return count.get(kind_of(s), 0) < per_kind
+    network = ("url", "domain", "ip", "email")
+    def same_ioc(s):
+        # "http://x.onion" and "x.onion" are one address; a file extension
+        # inside a registry key is not the same evidence, so network IOCs only
+        if s["kind"] not in network:
+            return None
+        v = s["value"].lower()
+        return next((c for c in chosen if c["kind"] in network
+                     and (v in c["value"].lower() or c["value"].lower() in v)), None)
+    def take(s, added=False):
+        chosen.append(dict(s, added=True) if added else s)
+        count[kind_of(s)] = count.get(kind_of(s), 0) + 1
+    def n_sm():
+        return sum(1 for s in chosen if s["tier"] != "weak")
+    def cap_out(s):
+        dup = same_ioc(s)
+        left_out[id(s)] = (f"same indicator as {dup['value'][:40]!r}, already in the rule" if dup
+                           else f"kind cap: the rule already has {per_kind} {kind_of(s)} "
+                                f"string(s); other kinds are preferred")
+    def usable(s):
+        return len(chosen) < max_strings and room(s) and not same_ioc(s)
+    for s in sorted([s for s in model if s["tier"] != "weak"], key=_pick_rank):
+        take(s) if usable(s) else cap_out(s)
+    spare = sorted(spare, key=_pick_rank)
+    taken = set()
+    for s in spare:   # 2. diversity
+        new_kind = count.get(kind_of(s), 0) == 0
+        if usable(s) and (s["tier"] == "strong" or new_kind):
+            take(s, True)
+            taken.add(id(s))
+    for s in spare:   # 3. top up
+        if n_sm() >= min_sm:
+            break
+        if id(s) not in taken and usable(s):
+            take(s, True)
+            taken.add(id(s))
+    for s in spare:
+        if id(s) not in taken and (not room(s) or same_ioc(s)):
+            cap_out(s)
+    for s in sorted([s for s in model if s["tier"] == "weak"], key=_pick_rank):
+        take(s) if usable(s) else cap_out(s)
+    return chosen, left_out
+
 def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_text: str, *,
                  notes: list[str], n_dropped: int, total: int, fallback_name: str, date: str,
                  generated_by: str, assess=None, map_mitre=None, exclude_values=(),
@@ -883,7 +957,8 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
                  references: Optional[dict[str, list[str]]] = None,
                  max_weak: Optional[int] = None, max_strings: Optional[int] = None,
                  min_strong_medium: Optional[int] = None,
-                 string_max_len: Optional[int] = None) -> dict:
+                 string_max_len: Optional[int] = None,
+                 max_per_kind: Optional[int] = None) -> dict:
     """See build_rule(policy="tiered").
 
     `assess(strings)` returns per string {"kind", "ti" (verdict dict or None),
@@ -897,6 +972,7 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
     max_strings = RULE_MAX_STRINGS if max_strings is None else max_strings
     min_sm = RULE_MIN_STRONG_MEDIUM if min_strong_medium is None else min_strong_medium
     max_len = STRING_MAX_LEN if string_max_len is None else string_max_len
+    per_kind = RULE_MAX_PER_KIND if max_per_kind is None else max_per_kind
     report = []   # every candidate string: kept / dropped, and why
 
     def record(value, kind, source, status, reason, tier=None):
@@ -952,8 +1028,9 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
         elif kind == "hash":
             drop = ("a file hash can't appear inside the file it identifies "
                     "(used only as threat-intel evidence for the family)")
-        elif s["string_type"] == "text" and brittle_reason(s["value"], kind, max_len):
-            drop = brittle_reason(s["value"], kind, max_len)
+        elif s["string_type"] == "text" and brittle_reason(s["value"], kind, max_len,
+                                                           artifact_text):
+            drop = brittle_reason(s["value"], kind, max_len, artifact_text)
         elif len(s["value"].encode()) < 4 and s["string_type"] == "text":
             drop = "shorter than 4 bytes"
         elif files and hits / files >= benign_drop_ratio:
@@ -967,16 +1044,17 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
         rated.append(dict(s, kind=kind, tier=tier, tier_reason=why, benign_hits=hits,
                           ti=info.get("ti")))
 
-    # 3. choose: the model's strings, topped up with strong/medium candidates
-    chosen = [s for s in rated if s["source"] == "model"]
-    spare = sorted([s for s in rated if s["source"] != "model" and s["tier"] != "weak"],
-                   key=lambda s: (TIER_ORDER[s["tier"]], s["benign_hits"], -len(s["value"])))
+    # 3. choose across kinds: the model's strings and strong/medium candidates
+    chosen, kind_capped = select_diverse(
+        [s for s in rated if s["source"] == "model"],
+        [s for s in rated if s["source"] != "model" and s["tier"] != "weak"],
+        min_sm=min_sm, max_strings=max_strings, per_kind=per_kind)
     n_sm = sum(1 for s in chosen if s["tier"] != "weak")
-    for s in spare:
-        if n_sm >= min_sm:
-            break
-        chosen.append(dict(s, added=True))
-        n_sm += 1
+    kinds = {s["kind"] for s in chosen}
+    if len(kinds) < RULE_TARGET_KINDS:
+        notes.append(f"the rule covers {len(kinds)} kind(s) of string "
+                     f"({', '.join(sorted(kinds))}): the artifact has no usable strong/medium "
+                     f"strings of other kinds")
     # weak strings: the most specific few, never more than strong+medium + 2
     weak = sorted([s for s in chosen if s["tier"] == "weak"],
                   key=lambda s: (s["benign_hits"], -len(s["value"])))
@@ -994,6 +1072,8 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
             reason = f"over the {max_strings}-string limit"
         elif id(s) in cut:
             reason = f"weak-string cap: at most {weak_cap} weak strings"
+        elif id(s) in kind_capped:
+            reason = kind_capped[id(s)]
         elif s["tier"] == "weak":
             reason = "weak (only adds to a match), and not chosen by the model"
         else:
@@ -1018,16 +1098,21 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
     family = versioned_family(raw_family, artifact_text)
     detection = detect_target_type(chosen, artifact_text)
     main_type = detection["type"]
-    note_signals = [s for s in rated if is_note_string(s["value"], s["kind"])
-                    or (s["kind"] in ("file_name", "file_path")
-                        and _NOTE_FILE.search(re.split(r"[\\/]", s["value"])[-1]))]
-    note_strings = [s for s in rated if is_note_string(s["value"], s["kind"])
-                    and s["tier"] != "weak"]
+    def note_file(s):
+        return s["kind"] in ("file_name", "file_path") and \
+            bool(_NOTE_FILE.search(re.split(r"[\\/]", s["value"])[-1]))
+    note_signals = [s for s in rated if is_note_string(s["value"], s["kind"]) or note_file(s)]
+    # the note rule mixes kinds too: note file names (notes and droppers name
+    # them), note phrases, and at most 2 onion addresses / e-mails
+    note_strings, _ = select_diverse(
+        [], [s for s in note_signals if s["tier"] != "weak"], min_sm=min_sm,
+        max_strings=max_strings, per_kind=per_kind)
+    note_strings = [dict(s, added=False) for s in note_strings]
     companion = {"generated": False, "reason": None}
     blocks = [("main", chosen, main_type)]
     if main_type in ("windows_pe", "linux_elf") and note_signals:
         if len(note_strings) >= 2:
-            blocks.append(("note", note_strings[:max_strings], NOTE_GUARD_TYPE))
+            blocks.append(("note", note_strings, NOTE_GUARD_TYPE))
             companion = {"generated": True,
                          "reason": "ransom-note evidence: " + ", ".join(
                              sorted({s['kind'] for s in note_signals}))}
@@ -1071,8 +1156,10 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
             block_strings.append(dict(s, id=f"{TIER_PREFIX[s['tier']]}_{counters[s['tier']]}",
                                       block=label, modifiers=mods))
         by_tier = {t: [s["id"] for s in block_strings if s["tier"] == t] for t in TIER_PREFIX}
+        # the model's N is for the main rule; a note rule needs any 2 note strings
         core, tier_level, n = tier_condition(by_tier["strong"], by_tier["medium"],
-                                             by_tier["weak"], n_hint=n_hint,
+                                             by_tier["weak"],
+                                             n_hint=n_hint if label == "main" else 2,
                                              require_more=require_more)
         guard = guard_for(ttype)
         condition = f"{guard} and ({core})" if guard else core

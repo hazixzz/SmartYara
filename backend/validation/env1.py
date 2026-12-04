@@ -246,8 +246,10 @@ def _lint_items(name: str, text: str, meta: dict, block: dict, strings: list[dic
     items.append(_check("short_strings", "No string under 4 bytes", "warn" if short else "pass",
                         f"too short: {', '.join('$' + i for i in short)}" if short
                         else "all strings are 4 bytes or longer"))
-    brittle = [f"${s['id']}: {brittle_reason(s['value'], s['kind'])}" for s in strings
-               if s["string_type"] == "text" and brittle_reason(s["value"], s["kind"])]
+    brittle = [f"${s['id']}: {brittle_reason(s['value'], s['kind'], artifact_text=artifact_text)}"
+               for s in strings
+               if s["string_type"] == "text"
+               and brittle_reason(s["value"], s["kind"], artifact_text=artifact_text)]
     items.append(_check("brittle", "No brittle strings", "warn" if brittle else "pass",
                         "; ".join(brittle) or "no log lines, timestamps or sandbox names"))
     if block.get("target_type") in ("windows_pe", "ransom_note"):
@@ -359,10 +361,17 @@ def _attack_mapping(intel: dict) -> dict:
                       f"not checked against ATT&CK data: {', '.join(unvalidated)} "
                       f"(run intel/update_attack.py)", details)
     if not detected:
-        seen = ", ".join(t["id"] for t in observed[:6])
+        # meta.mitre_attack stays detected-only (empty here); the mapping is
+        # still backed by evidence when the artifact shows behaviours
+        backed = [t for t in observed if t.get("evidence")]
+        if backed:
+            seen = ", ".join(t["id"] for t in backed[:6])
+            return _check("attack_mapping", "MITRE mapping backed by evidence", "pass",
+                          f"no technique proved by the rule's own strings; {len(backed)} "
+                          f"behaviour(s) observed in the artifact with evidence ({seen})",
+                          details)
         return _check("attack_mapping", "MITRE mapping backed by evidence", "warn",
-                      "no technique is detected by the rule's own strings"
-                      + (f"; observed in the artifact: {seen}" if seen else ""), details)
+                      "no ATT&CK technique has evidence in the rule or the artifact", details)
     return _check("attack_mapping", "MITRE mapping backed by evidence", "pass",
                   f"{len(detected)} technique(s), each with evidence in the rule and a valid "
                   f"ATT&CK ID" + (f"; {len(observed)} more observed in the artifact"

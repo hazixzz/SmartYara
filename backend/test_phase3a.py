@@ -234,8 +234,15 @@ def test_attack_mapping_pass_and_warn():
         '"Sandbox report (synthetic)"')
     r = report_for(no_attack)
     a = check(r, "attack_mapping")
-    assert a["status"] == "warn" and "observed in the artifact" in a["reason"]
-    assert "T1055" in a["reason"]
+    # nothing detected, but the artifact shows behaviours with evidence: PASS with a note
+    assert a["status"] == "pass" and "no technique proved by the rule's own strings" in a["reason"]
+    assert "observed in the artifact with evidence" in a["reason"] and "T1055" in a["reason"]
+    assert 'mitre_attack' not in no_attack     # meta stays detected-only
+    # no evidence anywhere: WARN
+    plain = "Report: loader_zx81.exe contacted zx-c2-update.top\n"
+    r = report_for(no_attack, artifact=plain)
+    a = check(r, "attack_mapping")
+    assert a["status"] == "warn" and not r["detected_techniques"] and not r["observed_behaviours"]
 
 def test_file_type_pass_and_fail():
     assert check(GOOD, "file_type")["status"] == "pass"
@@ -297,7 +304,7 @@ def assess_simple(strings):
 
 def build(values, artifact, *, candidates=None, family=None, **opts):
     spec = {"rule_name": "Test_Rule", "description": "test", "threat_level": "high",
-            "rationale": "test", "condition": {"type": "n_of", "n": 2},
+            "rationale": "test", "condition": {"type": "n_of", "n": opts.pop("n", 2)},
             "strings": [{"id": f"s{i}", "kind": "text", "value": v} for i, v in enumerate(values)]}
     if family:
         spec["target_family"] = family
@@ -309,20 +316,99 @@ def build(values, artifact, *, candidates=None, family=None, **opts):
                                                                       family=f, index=FAKE_INDEX),
                                            **opts))
 
+WEAK_MIX = ["CreateRemoteThread", "VirtualAllocEx", "WriteProcessMemory",   # api_name
+            "cmd.exe /c whoami", "vssadmin delete shadows /all /quiet",     # command_line
+            "192.168.1.50", "10.0.0.7"]                                     # private ip
+
 def test_b_weak_strings_are_capped():
-    apis = ["CreateRemoteThread", "VirtualAllocEx", "WriteProcessMemory", "OpenProcess",
-            "CreateProcessA", "RegSetValueExA", "GetProcAddress"]
-    artifact = "PE32 executable loader_zx81.exe " + " ".join(apis)
-    out = build(["loader_zx81.exe"] + apis, artifact)
+    artifact = "PE32 executable loader_zx81.exe\n" + "\n".join(WEAK_MIX)
+    out = build(["loader_zx81.exe"] + WEAK_MIX, artifact)
     tiers = [s["tier"] for s in out["strings"]]
     assert tiers.count("weak") == 3          # strong+medium (1) + 2
-    out = build(["loader_zx81.exe", "Global\\ZxMutex_9917", "zx-c2-update.top",
-                 "C:\\Users\\Public\\zx_cache.dat"] + apis,
-                artifact + " Global\\ZxMutex_9917 zx-c2-update.top C:\\Users\\Public\\zx_cache.dat",
-                max_weak=4)
+    more = ["Global\\ZxMutex_9917", "zx-c2-update.top", "C:\\Users\\Public\\zx_cache.dat"]
+    out = build(["loader_zx81.exe"] + more + WEAK_MIX, artifact + "\n" + "\n".join(more), max_weak=4)
     assert [s["tier"] for s in out["strings"]].count("weak") == 4   # RULE_MAX_WEAK
-    capped = [c for c in out["candidates"] if "weak-string cap" in c["reason"]]
-    assert len(capped) == 3
+    reasons = [c["reason"] for c in out["candidates"] if c["status"] == "not_used"]
+    assert sum("weak-string cap" in r for r in reasons) == 2       # 6 left after the kind cap
+    assert sum("kind cap" in r and "api_name" in r for r in reasons) == 1   # the 3rd API name
+
+# ── follow-ups: string diversity, encoding for unknown targets ───────────────
+def kinds_of(out, block="main"):
+    return [s["kind"] for s in out["strings"] if s["block"] == block]
+
+def test_diversity_at_most_two_per_kind_and_unused_kinds_preferred():
+    onions = ["lockbitapt6vx57t3eeqjofwgcglmutr3a35nygvokja5uuccip4ykyd.onion",
+              "lockbitsup4yezcd5enk5unncx3zcy7kw6wllyqmiyhvanjj352jayid.onion",
+              "lockbitsap2oaqhcun3syvbqt6n5nzt7fqosc6jdlmsfleu3ka4k2did.onion"]
+    cands = extract_candidates(LOCKBIT_LIKE, main.extract_indicators_regex(LOCKBIT_LIKE))
+    # the model picks 3 onions + the .hta, like the reviewed LockBit rule
+    out = build(["LockBit_Ransomware.hta"] + onions, LOCKBIT_LIKE, candidates=cands,
+                family="LockBit")
+    kinds = kinds_of(out)
+    assert max(kinds.count(k) for k in set(kinds)) <= 2, kinds
+    assert len(set(kinds)) >= 3, kinds
+    values = {s["value"] for s in out["strings"] if s["block"] == "main"}
+    assert "Restore-My-Files.txt" in values and ".lockbit" in values
+    assert "{2C5F9FCC-F266-43F6-BFD7-838DAE269E11}" in values
+    third = [c for c in out["candidates"] if c["value"] in onions and c["status"] == "not_used"]
+    assert len(third) == 1 and "kind cap" in third[0]["reason"]
+    # RULE_MAX_PER_KIND (passed in by main.RULE_OPTIONS) is honoured
+    wider = build(["LockBit_Ransomware.hta"] + onions, LOCKBIT_LIKE, candidates=cands,
+                  family="LockBit", max_per_kind=3)
+    assert sum(".onion" in s["value"] for s in wider["strings"] if s["block"] == "main") == 3
+    assert main.RULE_OPTIONS["max_per_kind"] == 2
+    # a strong candidate of a new kind is never "not needed" below RULE_MAX_STRINGS
+    for c in out["candidates"]:
+        if c["status"] == "not_used" and c["tier"] == "strong":
+            assert c["kind"] in kinds, c
+
+def test_onion_as_url_and_host_is_one_ioc_and_note_rule_needs_two():
+    urls = ["http://lockbitapt6vx57t3eeqjofwgcglmutr3a35nygvokja5uuccip4ykyd.onion",
+            "http://lockbitsup4yezcd5enk5unncx3zcy7kw6wllyqmiyhvanjj352jayid.onion",
+            "http://lockbitsap2oaqhcun3syvbqt6n5nzt7fqosc6jdlmsfleu3ka4k2did.onion"]
+    cands = extract_candidates(LOCKBIT_LIKE, main.extract_indicators_regex(LOCKBIT_LIKE))
+    out = build(["LockBit_Ransomware.hta"] + urls, LOCKBIT_LIKE, candidates=cands,
+                family="LockBit", n=5)   # the model asks for 5 of them
+    for block in ("main", "note"):
+        onions = [s["value"] for s in out["strings"] if s["block"] == block
+                  and ".onion" in s["value"]]
+        hosts = {v.split("//")[-1] for v in onions}
+        assert len(onions) <= 2 and len(hosts) == len(onions), (block, onions)
+    dup = [c for c in out["candidates"] if c["status"] == "not_used"
+           and "same indicator" in c["reason"]]
+    assert dup, out["candidates"]
+    note = next(b for b in out["blocks"] if b["label"] == "note")
+    assert note["n_required"] == 2 and "all of them" not in note["condition"]
+
+def test_diversity_new_kind_strong_kept_even_when_enough_strings():
+    artifact = PE_ARTIFACT + "Dropped: zx_payload_77.dll\n"
+    cands = extract_candidates(artifact, main.extract_indicators_regex(artifact))
+    out = build(["Global\\ZxMutex_9917", "zx-c2-update.top", "loader_zx81.exe",
+                 "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\zxload"], artifact,
+                candidates=cands, min_strong_medium=2)
+    values = {s["value"] for s in out["strings"]}
+    assert "zx_payload_77.dll" in values   # strong file name, kind already has room
+    # with a tiny string limit the cap wins over diversity
+    small = build(["Global\\ZxMutex_9917", "zx-c2-update.top"], artifact, candidates=cands,
+                  max_strings=2)
+    assert len([s for s in small["strings"] if s["block"] == "main"]) == 2
+
+def test_companion_rule_mixes_note_file_phrases_and_two_onions():
+    note_text = LOCKBIT_LIKE + 'Note text: "All your important files are encrypted and stolen"\n'
+    cands = extract_candidates(note_text, main.extract_indicators_regex(note_text))
+    out = build(REVIEWED, note_text, candidates=cands, family="LockBit")
+    assert out["companion"]["generated"] is True
+    note = [s for s in out["strings"] if s["block"] == "note"]
+    kinds = [s["kind"] for s in note]
+    assert kinds.count("domain") <= 2 and "file_name" in kinds and "ransom_note_text" in kinds, kinds
+
+def test_unknown_target_text_strings_get_ascii_wide():
+    s = {"value": "zx-c2-update.top", "kind": "domain", "string_type": "text"}
+    assert rb.string_modifiers(s, "unknown", "") == ["ascii", "wide", "nocase"]
+    assert rb.string_modifiers(s, "linux_elf", "") == ["nocase"]
+    out = build(["zx-c2-update.top", "zx_backdoor_cfg.ini"], "zx-c2-update.top zx_backdoor_cfg.ini")
+    assert out["target_type"] == "unknown"
+    assert '"zx-c2-update.top" ascii wide nocase' in out["rule_text"]
 
 SAMPLES = os.path.join(BACKEND, "eval", "samples")
 
@@ -356,6 +442,12 @@ def test_d_brittle_strings_are_dropped():
     assert classify.brittle_reason("http://x.top/" + "a" * 100, "url") is None
     assert classify.brittle_reason("d968a1fb4de606ef1126b5f226cbac76_x.exe", "file_name")
     assert classify.brittle_reason("73E.tmp.bmp", "file_name")
+    # a file name cut from the sample's own hash changes with every sample
+    md5_line = "MD5: FE51279A28ABA9E129B7215FACC9B848\n"
+    assert "sample's hash" in classify.brittle_reason(r"C:\windows\SysWow64\FE5127.ico",
+                                                      "file_path", artifact_text=md5_line)
+    assert classify.brittle_reason("FE5127.ico", "file_name") is None   # no hash to compare
+    assert classify.brittle_reason("ABCDEF.ico", "file_name", artifact_text=md5_line) is None
 
 def test_e_pe_text_strings_get_ascii_wide_and_nocase_only_where_it_makes_sense():
     out = build(["loader_zx81.exe", "Global\\ZxMutex_9917", "zx-c2-update.top", "CreateRemoteThread"],
@@ -599,6 +691,32 @@ def test_other_user_gets_404_for_validation():
     rid = upload()["rule_id"]
     assert client.get(f"/rules/{rid}/validation", headers=B).status_code == 404
     assert client.post(f"/rules/{rid}/validate", headers=B).status_code == 404
+
+def test_eval_temperature_and_repeat_stability():
+    sys.path.insert(0, os.path.join(BACKEND, "eval"))
+    saved_env, saved_temp = os.environ.get("DB_PATH"), main.LLM_TEMPERATURE
+    import run_eval
+    os.environ["DB_PATH"] = saved_env    # run_eval points it at its own temp DB
+    assert run_eval.agreement(["a", "a", "b"]) == 2 / 3
+    sig = run_eval.rule_signature(GOOD_RULE)
+    assert sig == run_eval.rule_signature(GOOD_RULE.replace("$s_med_1", "$x"))   # ids ignored
+    assert sig["condition"].startswith("uint16(0)")
+    out = os.path.join(TMP, "eval_out")
+    try:
+        run_eval.main_cli(["--dry-run", "--configs", "template", "--repeat", "2", "--out", out])
+        assert main.LLM_TEMPERATURE == 0.0          # the eval default
+        summary = open(os.path.join(out, "summary.md"), encoding="utf-8").read()
+        assert "temperature 0.0" in summary and "Stability over repeated runs" in summary
+        assert "| template | **average** | | **100%** | **100%** | **100%** |" in summary
+        assert len(os.listdir(os.path.join(out, "rules"))) == 4   # 2 artifacts x 2 runs
+        run_eval.main_cli(["--dry-run", "--configs", "template", "--temperature", "0.7",
+                           "--out", out + "2"])
+        assert main.LLM_TEMPERATURE == 0.7
+        assert "Stability" not in open(os.path.join(out + "2", "summary.md"),
+                                       encoding="utf-8").read()
+    finally:
+        main.LLM_TEMPERATURE = saved_temp
+    assert main.LLM_TEMPERATURE == 0.2              # the app's own setting
 
 if __name__ == "__main__":
     tests = [(n, f) for n, f in list(globals().items()) if n.startswith("test_") and callable(f)]

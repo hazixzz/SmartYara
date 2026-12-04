@@ -467,8 +467,10 @@ def fake_pe(body: bytes) -> bytes:
     return bytes(header) + b"PE\0\0" + body
 
 def test_benign_hit_triggers_one_tightening():
-    # a clean (PE) file that contains two of the medium strings
-    write_benign("clean_with_domains.bin", fake_pe(b" alpha-c2-domain.top beta-c2-domain.top"))
+    # a clean (PE) file that contains the medium strings (all three domains: the
+    # rule keeps at most 2 of one kind, whichever two it picks are in the file)
+    write_benign("clean_with_domains.bin", fake_pe(b" alpha-c2-domain.top beta-c2-domain.top "
+                                                   b"gamma-c2-domain.top"))
     main.BENIGN = BenignCorpus(BENIGN_DIR, main.DB_PATH)
     saved = main.BENIGN_DROP_THRESHOLD
     main.BENIGN_DROP_THRESHOLD = 1.0      # keep them, so the scan has something to catch

@@ -23,9 +23,16 @@ Outputs (in --out, default eval/out/<timestamp>/): results.csv with one row
 per artifact and configuration, and summary.md with per-configuration
 averages as a Markdown table for the report.
 
+Reproducibility: --temperature sets the models' sampling temperature (default
+0 here; the app keeps its own 0.2). --repeat N runs every configuration N
+times per artifact and adds a stability table: for each artifact, the share
+of runs that gave the most common string set, condition and detected
+techniques (100% = every run gave the same rule).
+
 Nothing here touches the app's database: it uses a temporary one.
 """
-import argparse, asyncio, csv, os, statistics, sys, tempfile, time
+import argparse, asyncio, csv, os, re, statistics, sys, tempfile, time
+from collections import Counter
 
 BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _TMP = tempfile.mkdtemp(prefix="smartyara_eval_")
@@ -179,7 +186,20 @@ def scan(rule_text: str, files: dict[str, bytes]) -> list[str]:
     rules = yara.compile(source=rule_text)
     return [name for name, data in files.items() if rules.match(data=data)]
 
-COLUMNS = ["artifact", "config", "generated_by", "compiled", "repaired", "latency_s",
+def rule_signature(rule_text: str) -> dict:
+    """What the stability table compares between runs: the string values with
+    their modifiers (ids and order ignored) and the condition(s)."""
+    strings = sorted(m.group(1).strip() for m in
+                     re.finditer(r"(?m)^\s*\$\w*\s*=\s*(.+)$", rule_text or ""))
+    conditions = [c.strip() for c in
+                  re.findall(r"(?s)condition:\s*(.*?)\n\s*\}", rule_text or "")]
+    return {"strings": "\n".join(strings), "condition": "\n".join(conditions)}
+
+def agreement(values: list) -> float:
+    """Share of runs that agree with the most common answer (1.0 = all the same)."""
+    return Counter(values).most_common(1)[0][1] / len(values) if values else 0.0
+
+COLUMNS = ["artifact", "config", "run", "generated_by", "compiled", "repaired", "latency_s",
            "n_indicators", "n_strings", "n_dropped", "strings_grounded_ratio",
            "condition_type", "n_required", "rag_sources", "target_family", "target_type",
            "confidence", "fp_risk", "n_strong", "n_medium", "n_weak", "mitre_techniques",
@@ -192,16 +212,17 @@ COLUMNS = ["artifact", "config", "generated_by", "compiled", "repaired", "latenc
 
 async def evaluate(artifacts: dict[str, bytes], benign: dict[str, bytes],
                    samples: dict[str, bytes], configs: list[dict], out_dir: str,
-                   use_nlp: bool) -> list[dict]:
+                   use_nlp: bool, repeat: int = 1) -> list[dict]:
     os.makedirs(os.path.join(out_dir, "rules"), exist_ok=True)
     rows = []
     for artifact, data in artifacts.items():
         stem = os.path.splitext(artifact)[0]
         own_samples = {n: d for n, d in samples.items() if n.startswith(stem)}
-        for config in configs:
-            print(f"[eval] {artifact} :: {config['name']}", flush=True)
+        for config, run in [(c, n) for c in configs for n in range(1, repeat + 1)]:
+            print(f"[eval] {artifact} :: {config['name']}"
+                  + (f" (run {run}/{repeat})" if repeat > 1 else ""), flush=True)
             r = await run_one(artifact, data, config, use_nlp)
-            row = {"artifact": artifact, "config": config["name"], **r}
+            row = {"artifact": artifact, "config": config["name"], "run": run, **r}
             if r["compiled"]:
                 fps = scan(r["rule_text"], benign)
                 row.update(self_match=bool(scan(r["rule_text"], {artifact: data})),
@@ -214,7 +235,8 @@ async def evaluate(artifacts: dict[str, bytes], benign: dict[str, bytes],
                 row.update(self_match=False, core_match=False, false_positive_hits="",
                            false_positive_files="",
                            detection_hit="" if not own_samples else False)
-            rule_file = f"{stem}__{config['name'].replace(':', '_')}.yar"
+            rule_file = (f"{stem}__{config['name'].replace(':', '_')}"
+                         f"{f'__run{run}' if repeat > 1 else ''}.yar")
             with open(os.path.join(out_dir, "rules", rule_file), "w", encoding="utf-8") as f:
                 f.write(r["rule_text"] + "\n")
             print(f"       -> {row['generated_by']}, compiled={row['compiled']}, "
@@ -231,6 +253,41 @@ def _pct(values) -> str:
 def _avg(values, digits=2) -> str:
     values = [float(v) for v in values if v not in ("", None)]
     return f"{statistics.mean(values):.{digits}f}" if values else "-"
+
+def stability(rows: list[dict]) -> dict:
+    """Agreement between repeated runs of one artifact and configuration."""
+    sigs = [rule_signature(r["rule_text"]) for r in rows]
+    return {"runs": len(rows),
+            "strings": agreement([s["strings"] for s in sigs]),
+            "condition": agreement([s["condition"] for s in sigs]),
+            "detected": agreement([r.get("detected_techniques") or "" for r in rows]),
+            "models": ", ".join(sorted({r["generated_by"] for r in rows}))}
+
+def stability_table(rows: list[dict], configs: list[dict]) -> list[str]:
+    if not any((r.get("run") or 1) > 1 for r in rows):
+        return []
+    lines = ["", "**Stability over repeated runs** (share of runs that agree with the most "
+                 "common result)", "",
+             "| Config | Artifact | Runs | Same strings | Same condition | "
+             "Same detected techniques | Generated by |",
+             "|---|---|---|---|---|---|---|"]
+    pct = lambda v: f"{100 * v:.0f}%"
+    for config in configs:
+        per = {}
+        for r in rows:
+            if r["config"] == config["name"]:
+                per.setdefault(r["artifact"], []).append(r)
+        stats = []
+        for artifact, rs in per.items():
+            s = stability(rs)
+            stats.append(s)
+            lines.append(f"| {config['name']} | {artifact} | {s['runs']} | {pct(s['strings'])} | "
+                         f"{pct(s['condition'])} | {pct(s['detected'])} | {s['models']} |")
+        if stats:
+            avg = lambda k: statistics.mean(s[k] for s in stats)
+            lines.append(f"| {config['name']} | **average** | | **{pct(avg('strings'))}** | "
+                         f"**{pct(avg('condition'))}** | **{pct(avg('detected'))}** | |")
+    return lines
 
 def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples: bool) -> str:
     lines = ["| Config | Runs | Model answered | Compiled | Repaired | Avg latency (s) | "
@@ -289,6 +346,7 @@ def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples:
             f"{conf.count('high')} / {conf.count('medium')} / {conf.count('low')} | "
             f"{_avg([count(r['detected_techniques']) for r in rs], 1)} / "
             f"{_avg([count(r['observed_behaviours']) for r in rs], 1)} |")
+    lines += stability_table(rows, configs)
     notes = [
         "",
         "- **Model answered**: share of runs where the configured model produced the rule "
@@ -327,7 +385,8 @@ def write_outputs(rows, configs, out_dir, n_benign, has_samples, args_text):
                 f"Date: {time.strftime('%Y-%m-%d %H:%M')}  \n"
                 f"Models: Gemini `{main.GEMINI_MODEL}`"
                 f"{' (fallback ' + main.GEMINI_FALLBACK_MODEL + ')' if main.GEMINI_FALLBACK_MODEL else ''}"
-                f", Ollama `{main.OLLAMA_MODEL}`; RAG top-k {main.RAG_TOP_K}, "
+                f", Ollama `{main.OLLAMA_MODEL}`; temperature {main.LLM_TEMPERATURE}; "
+                f"RAG top-k {main.RAG_TOP_K}, "
                 f"min score {main.RAG_MIN_SCORE}\n\n{summary}")
     return summary
 
@@ -344,7 +403,15 @@ def main_cli(argv=None):
                         "which is deterministic)")
     p.add_argument("--dry-run", action="store_true",
                    help="use 2 built-in artifacts and 2 benign files")
+    p.add_argument("--temperature", type=float, default=0.0,
+                   help="sampling temperature for both models (default 0 for reproducible "
+                        "runs; the app uses %(app)s)" % {"app": main.LLM_TEMPERATURE})
+    p.add_argument("--repeat", type=int, default=1,
+                   help="run each configuration N times per artifact and report stability")
     args = p.parse_args(argv)
+    if args.repeat < 1:
+        p.error("--repeat must be at least 1")
+    main.LLM_TEMPERATURE = args.temperature
 
     if args.dry_run:
         artifacts = {k: v.encode() for k, v in DRY_RUN_ARTIFACTS.items()}
@@ -363,9 +430,11 @@ def main_cli(argv=None):
     configs = [parse_config(c.strip()) for c in config_names if c.strip()]
     out_dir = args.out or os.path.join(BACKEND, "eval", "out", time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(out_dir, exist_ok=True)
-    print(f"[eval] {len(artifacts)} artifact(s) x {len(configs)} config(s); "
-          f"{len(benign)} benign, {len(samples)} sample file(s) -> {out_dir}")
-    rows = asyncio.run(evaluate(artifacts, benign, samples, configs, out_dir, args.use_nlp))
+    print(f"[eval] {len(artifacts)} artifact(s) x {len(configs)} config(s) x {args.repeat} run(s); "
+          f"{len(benign)} benign, {len(samples)} sample file(s); temperature "
+          f"{args.temperature} -> {out_dir}")
+    rows = asyncio.run(evaluate(artifacts, benign, samples, configs, out_dir, args.use_nlp,
+                                repeat=args.repeat))
     summary = write_outputs(rows, configs, out_dir, len(benign), bool(samples),
                             " ".join(["run_eval.py"] + (argv or sys.argv[1:])))
     print("\n" + summary)

@@ -130,6 +130,7 @@ RULE_OPTIONS = {
     "max_strings": int(os.getenv("RULE_MAX_STRINGS", str(rule_builder.MAX_STRINGS))),
     "min_strong_medium": int(os.getenv("RULE_MIN_STRONG_MEDIUM", "4")),
     "string_max_len": int(os.getenv("STRING_MAX_LEN", "80")),
+    "max_per_kind": int(os.getenv("RULE_MAX_PER_KIND", "2")),
 }
 VALIDATE_RATE_LIMIT = os.getenv("VALIDATE_RATE_LIMIT", "10/minute")   # per user
 MIN_JUSTIFICATION = 10   # characters, for each WARN row at approval
@@ -1191,6 +1192,10 @@ excerpt (first 1500 characters):
 5. Output ONLY the raw YARA rule — no explanation, no markdown fences.
 """
 
+# sampling temperature for both models; eval/run_eval.py sets it (default 0)
+# for reproducible runs, the app keeps 0.2
+LLM_TEMPERATURE = 0.2
+
 async def _call_gemini(model: str, system: str, prompt: str, deadline: float,
                        schema: Optional[dict] = None) -> tuple[Optional[str], str]:
     """Returns (text, "") on success or (None, reason) on failure.
@@ -1200,7 +1205,7 @@ async def _call_gemini(model: str, system: str, prompt: str, deadline: float,
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     # key goes in a header, not the URL, so it can't leak into logged errors
     headers = {"x-goog-api-key": GEMINI_API_KEY}
-    generation_config = {"temperature": 0.2,
+    generation_config = {"temperature": LLM_TEMPERATURE,
                          # thinking tokens count toward this limit, so leave headroom
                          "maxOutputTokens": 4096,
                          "thinkingConfig": _thinking_config(model)}
@@ -1266,7 +1271,7 @@ async def _call_ollama(model: str, system: str, prompt: str,
     body = {"model": model, "stream": False,
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": prompt}],
-            "options": {"temperature": 0.2, "num_predict": 1024,
+            "options": {"temperature": LLM_TEMPERATURE, "num_predict": 1024,
                         "num_ctx": OLLAMA_NUM_CTX}}
     if schema:
         body["format"] = schema

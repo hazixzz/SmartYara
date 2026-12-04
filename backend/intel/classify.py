@@ -168,7 +168,20 @@ def is_private_ip(value: str) -> bool:
     return a in (10, 127) or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168) \
         or (a == 169 and b == 254)
 
-def brittle_reason(value: str, kind: str, max_len: int = 80) -> str | None:
+_HASH_IN_TEXT = re.compile(r"\b(?:[A-Fa-f0-9]{64}|[A-Fa-f0-9]{40}|[A-Fa-f0-9]{32})\b")
+_HEX_STEM = re.compile(r"^([0-9A-Fa-f]{6,})(?:\.[A-Za-z0-9]{1,5})?$")
+
+def hash_derived_name(value: str, artifact_text: str) -> bool:
+    """A file name made from the start of one of the artifact's hashes
+    (e.g. "FE5127.ico" for MD5 FE51279A...): it changes with every sample."""
+    m = _HEX_STEM.match(base_name(value or ""))
+    if not m or not artifact_text:
+        return False
+    stem = m.group(1).lower()
+    return any(h.lower().startswith(stem) for h in _HASH_IN_TEXT.findall(artifact_text))
+
+def brittle_reason(value: str, kind: str, max_len: int = 80,
+                   artifact_text: str = "") -> str | None:
     """Why a string would break on the next sample (or isn't part of the
     malware at all), or None. URLs, registry keys and paths may be long;
     file names are checked for sandbox artefacts."""
@@ -180,6 +193,8 @@ def brittle_reason(value: str, kind: str, max_len: int = 80) -> str | None:
             return "a sandbox file name containing a hash; the real file is named differently"
         if _TEMP_NAME.match(base):
             return "a random temporary file name (changes on every run)"
+        if hash_derived_name(value, artifact_text):
+            return "a file name made from the sample's hash (changes with every sample)"
     if kind in ("url", "registry_key", "file_path"):
         return None
     if _TIMESTAMP.search(value):
