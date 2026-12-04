@@ -423,9 +423,8 @@ versions, editing, approval and export keep working as before.
 against the corpus. If it matches clean files, SmartYARA tightens it once:
 it drops the strings that matched, or if that is not possible, requires more
 strings. The result (before and after) is stored and shown.
-`validation/sample_scan.py` can also scan a folder of known samples
-(`manifest.json` lists each file's family) and report recall for the target
-family.
+`validation/sample_scan.py` tests a rule on real labelled samples in the Kali
+lab (Phase 3D, below).
 
 **7. Evidence-based ATT&CK.** Techniques come only from the rule's own
 strings (`rag/attack_map.json`), each with the string that proves it. IDs are
@@ -509,12 +508,12 @@ Editing or restoring a rule re-runs the analysis (TI from the cache only).
 
 | Level | When |
 |-------|------|
-| high | ≥ 1 IOC verified by threat intel for the target family, 0 clean-file hits, ≥ 3 strong/medium strings, **and a passing SIEM-lab test** (Phase 3B) |
-| medium | the static checks pass (Environment 1 has no FAIL), no lab test yet |
-| low | otherwise |
+| high | ≥ 1 IOC verified by threat intel for the target family, 0 clean-file hits, ≥ 3 strong/medium strings, **and a passing real-sample test**: the labelled dataset (Phase 3D) or the SIEM lab (Phase 3B) |
+| medium | the static checks pass (Environment 1 has no FAIL), no passing dataset/lab test yet |
+| low | otherwise, or the lab test failed, or the dataset test matched clean files |
 
-A rule that was never lab-tested can't be high. The reason is shown with the
-level and added to the rationale.
+A rule that was never tested on real samples can't be high. The reason is
+shown with the level and added to the rationale.
 
 ### Environment 1: static validation
 
@@ -541,12 +540,13 @@ will write to the same table with environment `wazuh-ubuntu` / `wazuh-kali`.
 
 ### Automated review checklist and approval
 
-The six manually ticked items are replaced by nine automated rows from
+The six manually ticked items are replaced by ten automated rows from
 Environment 1: Rule compiles (yara-python + YARA-X) · Name & meta complete ·
 Strings relevant, grounded & robust · Condition strength · No false positives
 on clean files · IOCs verified by threat intel · MITRE mapping backed by
-evidence · Correct file-type targeting & encoding · Tested in SIEM lab
-(Ubuntu + Kali), which says "not run yet" until Phase 3B.
+evidence · Correct file-type targeting & encoding · Tested on labelled
+dataset (Phase 3D, see below) · Tested in SIEM lab (Ubuntu + Kali), which
+says "not run yet" until Phase 3B.
 
 The analyst stays in the loop: they tick **I reviewed the automated results**
 and press Approve. The server blocks approval if any row is FAIL, if the rule
@@ -555,6 +555,60 @@ no justification (at least 10 characters). The approval stores a snapshot of
 the rows, the justifications and the validation it was based on, and the
 audit log records them. Rules approved before Phase 3A keep showing their old
 manual checklist.
+
+---
+
+## Labelled-dataset evaluation in the Kali lab (Phase 3D)
+
+Rules are tested on **real malware samples and clean files** before the SIEM
+lab. The samples (from MalwareBazaar) live **only inside the Kali VM**. The
+full procedure, the safety rules and how results are counted are in
+[backend/eval/dataset/README.md](backend/eval/dataset/README.md).
+
+- **Safety.**
+  - The laptop reaches Kali only over key-only SSH (`validation/kali.py`),
+    and refuses any `KALI_HOST` outside `LAB_SUBNET`.
+  - Samples stay as password-protected zips, are extracted only to
+    `/dev/shm` for a scan and deleted right after, and are never executed.
+  - Kali gets internet (NAT) only for the download, between the
+    `before-dataset` and `after-download` snapshots.
+- **Dataset (`eval/dataset/build_dataset.py`).**
+  - Up to 20 samples per family (`DATASET_FAMILIES`), chosen for variety.
+  - A label check with the YARA-Forge reference rules ("label confirmed" or
+    not).
+  - About 1,000 clean Windows PE files from this laptop and 500 Linux ELF
+    files from Kali.
+  - Separate clean *index* files, used only to filter strings.
+- **Split and inputs.** For each family, a seeded split puts 3 samples in
+  train and the rest in test.
+  - The `strings` of the training samples (shared by ≥ 2 of them, minus
+    clean-index strings) become a report-like artifact.
+  - Optionally, a real report goes in `eval/dataset/reports/<family>.txt`.
+  - Rules made from threat-intel-sourced reports and then checked with the
+    same threat intel are partly circular; the strings-from-samples input
+    avoids that.
+- **Evaluation (`eval/dataset/run_dataset_eval.py`).**
+  - Each family × input × config is generated with the normal pipeline at
+    temperature 0 and scanned on Kali with `yara -s`.
+  - It reports recall, precision, false positives on other families and on
+    clean files, the main rule vs the companion rule, which string kinds
+    carry detection, and results with and without label-unconfirmed
+    samples.
+  - The baseline is the family's YARA-Forge rules. `--repeat N` adds
+    stability.
+- **In the app.**
+  - **Test on dataset** on Rule Review calls
+    `POST /rules/{id}/validate?environment=dataset`. The rule's owner or an
+    admin can use it; it is rate limited and audited.
+  - The result is stored in `rule_validations` (environment `dataset`) and
+    feeds the checklist row **Tested on labelled dataset**:
+    - pass: recall ≥ `DATASET_MIN_RECALL` (0.7) and 0 FP;
+    - warn: not run, no samples for the family, low recall or other-family
+      matches;
+    - fail: any clean-file match.
+  - The result also feeds the confidence.
+  - If Kali is unreachable, the endpoint returns 503 with the reason, and
+    nothing else is affected.
 
 ---
 
@@ -580,6 +634,7 @@ All endpoints except register/login need `Authorization: Bearer <token>`.
 | POST | `/rules/{rule_id}/intel/refresh` | Ask the TI providers again, bypassing the cache (rate limited, audited) |
 | GET | `/rules/{rule_id}/validation` | Latest Environment 1 report and automated checklist (`stale` if the rule changed since) |
 | POST | `/rules/{rule_id}/validate` | Re-run the analysis and Environment 1 (rate limited, audited) |
+| POST | `/rules/{rule_id}/validate?environment=dataset[&family=...]` | Test the rule on the labelled dataset in the Kali lab, then re-run Environment 1 (owner or admin; rate limited, audited; 503 if Kali is unreachable) |
 | POST | `/rules/{rule_id}/approve` | Approve: `{"reviewed": true, "justifications": {row_id: text}}`; blocked by FAIL rows or a stale validation |
 | GET | `/rules/{rule_id}/export` | Download an approved rule as `.yar` |
 | GET | `/dashboard/stats` | Counts of artifacts, rules, approved/draft rules, indicators |
@@ -630,7 +685,12 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `RULE_MAX_PER_KIND` | `2` | Most strings of one kind in a rule (e.g. 2 onion addresses), so rules mix kinds |
 | `RULE_MIN_STRONG_MEDIUM` | `4` | Top a rule up from the artifact's candidates until it has this many strong/medium strings |
 | `STRING_MAX_LEN` | `80` | Longer strings are dropped as brittle (not URLs, registry keys or paths) |
-| `VALIDATE_RATE_LIMIT` | `10/minute` | Per user, for **Re-validate** |
+| `VALIDATE_RATE_LIMIT` | `10/minute` | Per user, for **Re-validate** and **Test on dataset** |
+| `KALI_HOST` / `KALI_USER` / `KALI_SSH_KEY` | – | The Kali lab VM (an IP inside `LAB_SUBNET`), its SSH user and private key path (forward slashes) |
+| `LAB_SUBNET` | – | The host-only lab network; anything outside it is refused |
+| `KALI_DATASET_DIR` | `/opt/smartyara-dataset` | Dataset folder on Kali |
+| `DATASET_FAMILIES` | `LockBit,AgentTesla,RedLineStealer,Remcos,AsyncRAT,Formbook,Mirai` | Families downloaded and evaluated |
+| `DATASET_MIN_RECALL` | `0.7` | Recall needed to pass **Tested on labelled dataset** |
 | `GCP_NLP_API_KEY` | – | Google NLP; without it indicators come from regex |
 | `MAX_UPLOAD_MB` | `5` | Largest accepted upload |
 | `ALLOWED_EXTENSIONS` | `txt,log,json,csv,xml,md` | Accepted upload types (keep the frontend picker in sync) |
@@ -654,7 +714,10 @@ python test_phase2b.py
 python test_fixes_2b.py
 python test_phase2c.py
 python test_phase3a.py
+python test_phase3d.py
 ```
+
+`test_phase3d.py` mocks SSH and Kali: it never touches a sample or the lab.
 
 `test_phase2b.py` uses a fake Ollama and a tiny fake knowledge base, so it
 needs neither Ollama nor `rag/kb.sqlite`. `test_phase2c.py` uses mocked
