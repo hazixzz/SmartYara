@@ -616,6 +616,23 @@ full procedure, the safety rules and how results are counted are in
   - The result also feeds the confidence.
   - If Kali is unreachable, the endpoint returns 503 with the reason, and
     nothing else is affected.
+  - **FP risk says how it was measured.** It is `low (estimated)` (string
+    tiers + benign corpus) until a dataset or lab test of the same rule
+    text. Then it is recalculated from the measured false-positive rates,
+    e.g. `low (tested)` = 0 of ≥1,000 clean files. The dataset box shows
+    recall, precision and the false-positive rates. The model never sets
+    `confidence` or `fp_risk`.
+- **Honest metrics.**
+  - "Effective" recall counts rules Environment 1 blocks as 0, because the
+    app can't approve them.
+  - Every macro average uses the same families, including those with no
+    reference rule (counted as 0).
+  - Results: Gemini 33% raw, 8% effective, vs 13% for the YARA-Forge
+    reference over all 7 families.
+  - Clustering the training samples into variants (`--train-mode clusters`)
+    raised effective recall from 8% to 20% on the four families whose rules
+    pass Env1, still with 0 false positives.
+  - Details are in the dataset README.
 
 ---
 
@@ -698,6 +715,8 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `KALI_DATASET_DIR` | `/opt/smartyara-dataset` | Dataset folder on Kali |
 | `DATASET_FAMILIES` | `LockBit,AgentTesla,RedLineStealer,Remcos,AsyncRAT,Formbook,Mirai` | Families downloaded and evaluated |
 | `DATASET_MIN_RECALL` | `0.7` | Recall needed to pass **Tested on labelled dataset** |
+| `DATASET_TRAIN_MODE` | `k` | Dataset evaluation: one rule from the K training samples (`k`) or one rule per variant cluster (`clusters`, better recall in the recall experiment) |
+| `TI_ENRICH` | `false` | Show extra ThreatFox IOCs for the target family as "suggested, not in the artifact" (never added to the rule; see `backend/eval/dataset/README.md` for why it is off) |
 | `GCP_NLP_API_KEY` | – | Google NLP; without it indicators come from regex |
 | `MAX_UPLOAD_MB` | `5` | Largest accepted upload |
 | `ALLOWED_EXTENSIONS` | `txt,log,json,csv,xml,md` | Accepted upload types (keep the frontend picker in sync) |

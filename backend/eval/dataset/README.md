@@ -54,7 +54,9 @@ ABUSECH_AUTH_KEY=...            # already there (threat intel); used for the dow
 # optional
 DATASET_FAMILIES=LockBit,AgentTesla,RedLineStealer,Remcos,AsyncRAT,Formbook,Mirai
 DATASET_MIN_RECALL=0.7
+DATASET_TRAIN_MODE=k              # or clusters (see the recall experiment)
 KALI_DATASET_DIR=/opt/smartyara-dataset
+TI_ENRICH=false                   # suggested family IOCs (see below)
 ```
 
 If SSH says **UNPROTECTED PRIVATE KEY FILE**, restrict the key file to your
@@ -115,7 +117,7 @@ own user:
 7. **Optional real reports (Option A).** Put a real report in
    `reports/<family>.txt`. It is evaluated as input `report`, next to
    `train`.
-8. **Evaluate.** Run `python eval/dataset/run_dataset_eval.py [--configs ...] [--repeat 3]`.
+8. **Evaluate.** Run `python eval/dataset/run_dataset_eval.py [--configs ...] [--repeat 3] [--train-mode clusters]`.
    - It generates every rule with the normal pipeline (threat intel, tiers,
      diversity, Environment 1) at temperature 0.
    - It scans all the rules on Kali at once.
@@ -159,6 +161,156 @@ If anything goes wrong, revert to **before-dataset** (no samples) or
 - **Circularity.** Rules generated from threat-intel-sourced reports and
   then checked with the same threat intel are partly circular. The
   strings-from-training-samples input avoids that.
+- **False-positive rate (FPR).** FPR clean = FP clean ÷ clean files
+  scanned. FPR other = FP other ÷ other-family samples scanned. Both are in
+  `results.csv`, `summary.md`, the stored dataset validation and the Rule
+  Review dataset box.
+
+## Honest metrics: raw vs effective recall
+
+- **Raw** numbers count every generated rule.
+- **Effective** numbers count a rule that Environment 1 FAILs (or that
+  doesn't compile) as **0 detections and 0 false positives**. The app
+  refuses to approve such a rule, so it would never be deployed. A raw
+  recall of 88% means nothing if the rule is blocked: in the first run,
+  those 88% came from .NET boilerplate that also matched 166 clean files.
+- **The same families for every row.** Every macro average (each config
+  and the YARA-Forge reference) is taken over the **same** families:
+  - A family without a rule counts as recall 0.
+  - A family where no reference rule matched counts as 0 for the reference
+    and is listed in the "Families counted as 0" column, not silently left
+    out.
+  - Precision is averaged only over the families where it is defined (at
+    least one match), and the table shows how many (`n=`).
+- **Rebuilding a summary.** `run_dataset_eval.py --from <out dir>` rebuilds
+  a summary from the saved rules with a fresh scan; no new rules are
+  generated. `--recheck-env1` also re-runs Environment 1 with the current
+  benign corpus and threat intel.
+
+Corrected overall table of the final run (7 families; `train` input):
+
+| Config | Macro recall raw | Macro recall effective (Env1 at the time) | Effective after the .NET corpus + TI fix |
+|---|---|---|---|
+| Gemini (RAG) | 33% | 6% | 8% |
+| Gemini (no RAG) | 32% | 5% | 7% |
+| Ollama (RAG) | 32% | 6% | 8% |
+| Template | 26% | 0% | 0% |
+| Reference (all family rules) | 13% | 13% | 13% |
+| Reference (best single rule) | 12% | 12% | 12% |
+
+There is no matching reference rule for AgentTesla, Formbook or Mirai, so
+the reference counts 0 for them.
+
+## .NET assemblies in Environment 1's benign corpus
+
+Environment 1 scans every rule against the app's benign corpus
+(`BENIGN_DIR`). Its 300 files had almost no .NET assemblies, so rules built
+from .NET boilerplate (`System.*` names, `CompilationRelaxationsAttribute`,
+`4.0.0.0`) passed that scan but matched 166 of the 1,000 evaluation clean
+files.
+
+```
+python eval/dataset/build_dataset.py --clean-hashes
+python eval/make_benign_corpus.py --add-dotnet 150 --exclude-hashes eval/dataset/cache/clean_manifest.csv
+python eval/dataset/build_dataset.py --push-index
+```
+
+- **`--add-dotnet`** adds 150 clean .NET assemblies (PE files with a CLR
+  header) from the .NET Framework folders and the GAC. It skips any file
+  whose SHA-256 is in the evaluation clean set, so the corpus and the
+  1,500 evaluation clean files never overlap.
+- **`--push-index`** copies the corpus to Kali's `index/windows`, so the
+  strings filter uses it too. It refuses if any file is shared with the
+  evaluation set.
+
+Result: Environment 1 now fails all 6 .NET boilerplate rules of the
+stability run (AgentTesla and Formbook) in its *own* clean-file check (77–129
+corpus hits; before, 0). Before, they failed only on condition strength.
+
+## Recall experiment (`recall_experiment.py`)
+
+The experiment covers the families whose rules pass Environment 1:
+LockBit, RedLineStealer, Remcos and AsyncRAT.
+
+- **Fair test set.** The first 5 samples of each family's seeded order are
+  the training pool. The other 15 are **one** test set that every variant
+  uses. The K=3 set is the first 3 of the pool, the same as the normal
+  split.
+- **Variants:**
+  - `k3`: strings shared by ≥2 of 3 training samples (as in Phase 3D);
+  - `k5`: strings shared by ≥2 of 5;
+  - `clusters`: the 5 training samples clustered by Jaccard similarity of
+    their filtered string sets (average linkage, merge at ≥0.25, at most 3
+    clusters), with one rule per cluster. A test sample counts as detected
+    if any cluster's main rule matches it, and any match on a clean file or
+    another family counts as a false positive;
+  - `report+k5` (LockBit only): the real report followed by the K=5
+    strings.
+- **Settings:** Gemini tiered, temperature 0.
+
+Results (raw = effective here; every variant had 0 false positives):
+
+| Family | k3 | k5 | clusters | report+k5 |
+|---|---|---|---|---|
+| LockBit | 13% | 13% | 13% (2 of 3 cluster rules blocked) | 7% |
+| RedLineStealer | 0% | 0% | **33%** | – |
+| Remcos | 7% | 7% | **20%** | – |
+| AsyncRAT | 13% | 13% | 13% (1 cluster) | – |
+| **Macro (effective)** | 8% | 8% | **20%** | – |
+
+- **K=5 adds nothing over K=3.** The extra samples barely change which
+  strings are shared by at least 2.
+- **Clustering helps** when a family's samples are different variants:
+  single-sample clusters cover the variants the shared strings miss. All
+  of it is at 0 false positives on 1,500 clean files and 120 other-family
+  samples.
+- **The option:** `build_dataset.py --artifacts --train-mode clusters` and
+  `run_dataset_eval.py --train-mode clusters`, or `DATASET_TRAIN_MODE=clusters`.
+  The default stays `k`. The gain rests on two families and 15 test samples
+  each, so the default stays until repeated runs confirm it.
+- **A finding along the way:** `https://tox.chat/download.html` (a public
+  messenger download page that many ransom notes point to) is linked by OTX
+  to 9 unrelated families. It made Environment 1 fail the LockBit rules as
+  "linked to another family". Threat intel now treats an IOC linked to ≥3
+  distinct families as shared infrastructure (`malicious_unattributed`),
+  not as evidence for another family.
+
+## FP risk: estimated vs tested
+
+- **Before a test:** a new rule's `fp_risk` is **estimated**, from the
+  string tiers and the benign-corpus scan. Rule meta and the UI show e.g.
+  `low (estimated)`.
+- **After a dataset or lab test of the same rule text:** it is
+  recalculated from the **measured** rates and becomes **tested**
+  (`fp_risk_basis`):
+  - low: 0 clean-file matches over ≥1,000 clean files and 0 other-family
+    matches;
+  - medium: 0 clean-file matches, but fewer clean files or some
+    other-family matches;
+  - high: any clean-file match.
+- **On export,** an approved rule's meta then says e.g. `low (tested)`.
+- **After an edit,** the rule is estimated again (the test was of the old
+  text).
+- **The model never sets these:** `confidence` and `fp_risk` are always
+  set by code. Values the model puts in its JSON are ignored, and in the
+  raw-YARA mode the model's own `confidence` / `fp_risk` meta lines are
+  removed.
+
+## Optional threat-intel enrichment (`TI_ENRICH`, default off)
+
+With `TI_ENRICH=true`, the rule's intel (Strength panel) also lists recent
+ThreatFox IOCs for the target family that are **not in the artifact**,
+marked "suggested, not in the artifact". They are never added to the rule;
+the analyst can add one by editing.
+
+It is off by default for two reasons:
+- Feed IOCs are mostly network indicators (C2 IPs, domains, URLs) that often
+  don't appear inside the file at all.
+- A rule built from feed IOCs and then "verified" by the same feed would be
+  circular.
+
+MalwareBazaar is not used for suggestions, because its records are
+whole-file hashes and sample names.
 
 ## In the app
 
