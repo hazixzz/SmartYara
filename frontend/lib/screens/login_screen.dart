@@ -67,10 +67,10 @@ class _LoginScreenState extends State<LoginScreen> {
             decoration: BoxDecoration(
               color: _panelColor,
               borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: _accentColor.withOpacity(0.3)),
+              border: Border.all(color: _accentColor.withValues(alpha: 0.3)),
               boxShadow: [
                 BoxShadow(
-                  color: _accentColor.withOpacity(0.12),
+                  color: _accentColor.withValues(alpha: 0.12),
                   blurRadius: 42,
                   spreadRadius: 6,
                 )
@@ -91,7 +91,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   width: 72,
                   height: 72,
                   decoration: BoxDecoration(
-                    color: _accentColor.withOpacity(0.15),
+                    color: _accentColor.withValues(alpha: 0.15),
                     borderRadius: BorderRadius.circular(18),
                   ),
                   child: Icon(_topIcon, color: _accentColor, size: 36),
@@ -128,9 +128,9 @@ class _LoginScreenState extends State<LoginScreen> {
                   Container(
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
-                      color: Colors.red.withOpacity(0.12),
+                      color: Colors.red.withValues(alpha: 0.12),
                       borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: Colors.red.withOpacity(0.45)),
+                      border: Border.all(color: Colors.red.withValues(alpha: 0.45)),
                     ),
                     child: Row(children: [
                       const Icon(Icons.error_outline, color: Colors.red, size: 18),
@@ -195,7 +195,7 @@ class _LoginScreenState extends State<LoginScreen> {
       child: Container(
         height: 50,
         decoration: BoxDecoration(
-          color: active ? _accentColor.withOpacity(0.18) : Colors.white12,
+          color: active ? _accentColor.withValues(alpha: 0.18) : Colors.white12,
           borderRadius: BorderRadius.circular(14),
           border: Border.all(
             color: active ? _accentColor : Colors.white10,

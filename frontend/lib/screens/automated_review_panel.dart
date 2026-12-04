@@ -147,6 +147,7 @@ class AutomatedReviewPanel extends StatelessWidget {
   Widget _datasetBox(Map<String, dynamic> d) {
     final m = Map<String, dynamic>.from(d['metrics'] ?? {});
     String pct(dynamic x) => x == null ? '-' : '${((x as num) * 100).round()}%';
+    String rate(dynamic x) => x == null ? '-' : '${((x as num) * 100).toStringAsFixed(2)}%';
     final conf = d['confirmed_only'] == null
         ? null
         : Map<String, dynamic>.from(d['confirmed_only']);
@@ -176,7 +177,9 @@ class AutomatedReviewPanel extends StatelessWidget {
             _metric('Recall', '${pct(m['recall'])} (${m['tp']}/${m['n_positive']})'),
             _metric('Precision', pct(m['precision'])),
             _metric('FP clean', '${m['fp_clean']} of ${m['n_clean']}'),
+            _metric('FPR clean', rate(m['fpr_clean'])),
             _metric('FP other families', '${m['fp_other']} of ${m['n_other']}'),
+            _metric('FPR other', rate(m['fpr_other'])),
             if (conf != null && conf['recall'] != null)
               _metric('Recall (label-confirmed)',
                   '${pct(conf['recall'])} (${conf['tp']}/${conf['n_positive']})'),

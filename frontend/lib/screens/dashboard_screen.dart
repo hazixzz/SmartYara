@@ -101,9 +101,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
             decoration: BoxDecoration(
-              color: const Color(0xFF00D4FF).withOpacity(0.1),
+              color: const Color(0xFF00D4FF).withValues(alpha: 0.1),
               borderRadius: BorderRadius.circular(4),
-              border: Border.all(color: const Color(0xFF00D4FF).withOpacity(0.3)),
+              border: Border.all(color: const Color(0xFF00D4FF).withValues(alpha: 0.3)),
             ),
             child: const Text('ANALYST DASHBOARD',
                 style: TextStyle(color: Color(0xFF00D4FF),
@@ -244,7 +244,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       decoration: BoxDecoration(
         color: const Color(0xFF112240),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: color.withOpacity(0.2)),
+        border: Border.all(color: color.withValues(alpha: 0.2)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -306,7 +306,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         leading: Container(
           width: 42, height: 42,
           decoration: BoxDecoration(
-            color: const Color(0xFF00D4FF).withOpacity(0.1),
+            color: const Color(0xFF00D4FF).withValues(alpha: 0.1),
             borderRadius: BorderRadius.circular(8),
           ),
           child: const Icon(Icons.insert_drive_file,
@@ -344,7 +344,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           icon: const Icon(Icons.code, size: 16),
           label: const Text('View Rule'),
           style: ElevatedButton.styleFrom(
-            backgroundColor: const Color(0xFF00D4FF).withOpacity(0.15),
+            backgroundColor: const Color(0xFF00D4FF).withValues(alpha: 0.15),
             foregroundColor: const Color(0xFF00D4FF),
             side: const BorderSide(color: Color(0xFF00D4FF), width: 1),
             shape: RoundedRectangleBorder(

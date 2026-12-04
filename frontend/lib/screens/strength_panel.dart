@@ -93,8 +93,9 @@ class StrengthPanel extends StatelessWidget {
           ]),
           const SizedBox(height: 8),
           Wrap(spacing: 8, runSpacing: 8, children: [
-            _badge('FP risk: ${intel['fp_risk'] ?? '?'}', levelColor(intel['fp_risk']),
-                intel['fp_risk_reason']),
+            // "low (estimated)" until a dataset/lab test measures it ("low (tested)")
+            _badge('FP risk: ${intel['fp_risk_label'] ?? intel['fp_risk'] ?? '?'}',
+                levelColor(intel['fp_risk']), intel['fp_risk_reason']),
             _badge('Confidence: ${intel['confidence'] ?? '?'}',
                 levelColor(intel['confidence'], goodIsHigh: true),
                 intel['confidence_reason'] as String?),
@@ -133,12 +134,40 @@ class StrengthPanel extends StatelessWidget {
           ],
           for (final n in List<String>.from(intel['mitre_notes'] ?? []))
             Text(n, style: const TextStyle(color: Colors.white38, fontSize: 11)),
+          ..._suggestions(intel['suggested_iocs']),
           const SizedBox(height: 8),
           Text(_providersLine(intel),
               style: const TextStyle(color: Colors.white24, fontSize: 11)),
         ],
       ),
     );
+  }
+
+  // TI_ENRICH (off by default): extra family IOCs from ThreatFox that are NOT
+  // in the artifact. Shown only; never added to the rule (edit it to add one).
+  List<Widget> _suggestions(dynamic raw) {
+    if (raw is! Map || raw['enabled'] != true) return const [];
+    final items = List<Map<String, dynamic>>.from(
+        (raw['suggestions'] as List? ?? []).map((e) => Map<String, dynamic>.from(e)));
+    return [
+      const SizedBox(height: 14),
+      _sectionTitle('Suggested family IOCs from ${raw['source'] ?? 'threat intel'} '
+          '(suggested, not in the artifact)'),
+      Text('${raw['note'] ?? ''}',
+          style: const TextStyle(color: Colors.white38, fontSize: 11)),
+      const SizedBox(height: 4),
+      if (items.isEmpty)
+        const Text('No suggestions.', style: TextStyle(color: Colors.white38, fontSize: 12))
+      else
+        ...items.take(20).map((s) => Padding(
+              padding: const EdgeInsets.only(bottom: 2),
+              child: SelectableText(
+                  '${s['value']}  ·  ${s['type'] ?? ''}  ·  ${s['threat_type'] ?? ''}'
+                  '${s['first_seen'] != null ? '  ·  first seen ${s['first_seen']}' : ''}',
+                  style: const TextStyle(
+                      color: Colors.white60, fontFamily: 'monospace', fontSize: 11)),
+            )),
+    ];
   }
 
   Widget _sectionTitle(String text) => Padding(

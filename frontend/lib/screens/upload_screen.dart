@@ -94,13 +94,13 @@ class _UploadScreenState extends State<UploadScreen> {
                   padding: const EdgeInsets.all(40),
                   decoration: BoxDecoration(
                     color: _uploading
-                        ? const Color(0xFF00D4FF).withOpacity(0.05)
-                        : const Color(0xFF00D4FF).withOpacity(0.03),
+                        ? const Color(0xFF00D4FF).withValues(alpha: 0.05)
+                        : const Color(0xFF00D4FF).withValues(alpha: 0.03),
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(
                       color: _uploading
-                          ? const Color(0xFF00D4FF).withOpacity(0.6)
-                          : const Color(0xFF00D4FF).withOpacity(0.25),
+                          ? const Color(0xFF00D4FF).withValues(alpha: 0.6)
+                          : const Color(0xFF00D4FF).withValues(alpha: 0.25),
                       width: 2,
                       strokeAlign: BorderSide.strokeAlignInside,
                     ),
@@ -196,7 +196,7 @@ class _UploadScreenState extends State<UploadScreen> {
       decoration: BoxDecoration(
         color: const Color(0xFF0D1B2A),
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFF00D4FF).withOpacity(0.2)),
+        border: Border.all(color: const Color(0xFF00D4FF).withValues(alpha: 0.2)),
       ),
       child: Row(children: [
         if (_uploading)
@@ -218,7 +218,7 @@ class _UploadScreenState extends State<UploadScreen> {
 
   Widget _pipeStep(IconData icon, String label) {
     return Column(mainAxisSize: MainAxisSize.min, children: [
-      Icon(icon, color: const Color(0xFF00D4FF).withOpacity(0.6), size: 18),
+      Icon(icon, color: const Color(0xFF00D4FF).withValues(alpha: 0.6), size: 18),
       const SizedBox(height: 4),
       Text(label,
           style: const TextStyle(color: Colors.white38, fontSize: 9,
