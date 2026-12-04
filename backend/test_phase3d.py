@@ -173,6 +173,47 @@ def test_pick_varied_prefers_different_dates_and_the_main_file_type():
     assert len(picked) == 6 and all(r["file_type"] == "exe" for r in picked)
     assert len({r["first_seen"][:10] for r in picked}) == 6      # 6 different dates
 
+def test_download_falls_back_to_tag_when_the_signature_is_spelled_differently():
+    base = tempfile.mkdtemp()
+    os.makedirs(os.path.join(base, "zips"))
+    asked = []
+    def fake_post(data, key, timeout=60):
+        asked.append(data["query"])
+        if data["query"] == "get_siginfo":
+            return json.dumps({"query_status": "no_results"}).encode()
+        return json.dumps({"query_status": "ok", "data": [
+            {"sha256_hash": f"h{i}", "file_type": "exe", "first_seen": f"2024-0{i + 1}-01",
+             "signature": "FamXRAT"} for i in range(3)] + [
+            {"sha256_hash": "other", "file_type": "exe", "first_seen": "2024-05-01",
+             "signature": "SomethingElse"}]}).encode()
+    saved = (kt.mb_post, kt.has_internet, kt.time.sleep)
+    kt.mb_post, kt.has_internet, kt.time.sleep = fake_post, (lambda timeout=5: True), (lambda s: None)
+    try:
+        r = kt.cmd_download({"dataset_dir": base, "families": ["FamX"], "per_family": 5,
+                             "dry_run": True, "auth_key": "k"})
+    finally:
+        kt.mb_post, kt.has_internet, kt.time.sleep = saved
+    info = r["families"]["FamX"]
+    assert asked == ["get_siginfo", "get_taginfo"] and info["planned"] == 3
+    assert "FamXRAT" in info["note"] and info["to_download"] == 3     # "other" was left out
+
+def test_dotnet_names_and_version_numbers_are_not_network_iocs():
+    from intel.classify import classify_string
+    for v in ("System.Drawing.Bitmap", "System.CodeDom.Compiler",
+              "Microsoft.VisualBasic.CompilerServices", "4.0.0.0", "16.10.0.0", "0.9.1.2",
+              "10.0.19041.1"):
+        assert classify_string(v) == "generic_text", v
+    for v, kind in (("evil-update.top", "domain"), ("cdn.Example.COM", "domain"),
+                    ("185.220.101.7", "ip"), ("185.220.101.7:443", "ip"),
+                    ("LockBit_Ransomware.hta", "file_name"), ("Stub.exe", "file_name"),
+                    ("api.ip.sb", "domain")):
+        assert classify_string(v) == kind, (v, classify_string(v))
+
+def test_stated_elf_type_decides_the_target():
+    from intel.filetype import detect_target_type
+    text = "Suspected family: X\nFile type: ELF 32-bit LSB executable (3)\n"
+    assert detect_target_type([], text)["type"] == "linux_elf"
+
 # ── 4. metrics ───────────────────────────────────────────────────────────────
 def H(set_, file, rule, strings=(), ns="g0"):
     return {"set": set_, "file": file, "ns": ns, "rule": rule, "strings": list(strings)}

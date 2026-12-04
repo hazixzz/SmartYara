@@ -72,7 +72,9 @@ own user:
 3. **Download.** Follow the procedure below, then run
    `python eval/dataset/build_dataset.py --download`.
    - It queries `get_siginfo` for each family and keeps the family's main
-     binary type (exe, dll or elf).
+     binary type (exe, dll or elf). If the signature is spelled differently
+     (e.g. "RemcosRAT" for Remcos), it falls back to `get_taginfo` and keeps
+     only records whose signature starts with the family name.
    - It picks up to N samples (default 20), spread over as many different
      `first_seen` dates as possible.
    - It downloads each zip, checks its SHA-256 in `/dev/shm`, and writes

@@ -82,6 +82,9 @@ def file_magic(path: str) -> str:
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
+def free_gb(path: str = "/") -> float:
+    return round(shutil.disk_usage(path).free / 1e9, 1)
+
 def has_internet(timeout: float = 5) -> bool:
     try:
         urllib.request.urlopen(MB_API, timeout=timeout)
@@ -144,7 +147,6 @@ class Extracted:
 # ── selfcheck ────────────────────────────────────────────────────────────────
 def cmd_selfcheck(p: dict) -> dict:
     base = p["dataset_dir"]
-    st = os.statvfs("/")
     tools = {t: bool(shutil.which(t)) for t in ("yara", "strings", "file", "7z", "sha256sum")}
     rows = read_manifest(base)
     fams = defaultdict(int)
@@ -156,7 +158,7 @@ def cmd_selfcheck(p: dict) -> dict:
             folder = os.path.join(paths(base)[d], k)
             clean[f"{d}:{k}"] = len(os.listdir(folder)) if os.path.isdir(folder) else 0
     return {"addresses": own_addresses(), "internet": has_internet(),
-            "free_gb": round(st.f_bavail * st.f_frsize / 1e9, 1), "tools": tools,
+            "free_gb": free_gb(), "tools": tools,
             "samples": dict(fams), "clean": clean,
             "yara": subprocess.run(["yara", "--version"], capture_output=True,
                                    text=True).stdout.strip()}
@@ -210,8 +212,7 @@ def cmd_download(p: dict) -> dict:
                          "download step only."}
     if not dry and not key:
         return {"error": "no MalwareBazaar Auth-Key was passed"}
-    st = os.statvfs("/")
-    report["free_gb"] = round(st.f_bavail * st.f_frsize / 1e9, 1)
+    report["free_gb"] = free_gb()
     for fam in families:
         plan_path = os.path.join(pa["plans"], re.sub(r"[^A-Za-z0-9_.-]", "_", fam) + ".json")
         existing = sum(1 for r in have.values() if r["family"] == fam)
@@ -230,6 +231,19 @@ def cmd_download(p: dict) -> dict:
             try:
                 resp = json.loads(mb_post({"query": "get_siginfo", "signature": fam,
                                            "limit": "1000"}, key))
+                if resp.get("query_status") != "ok":
+                    # the signature may be spelled differently (e.g. with a
+                    # "RAT"/"Stealer" suffix): ask by tag, keep records whose
+                    # signature starts with the family name
+                    time.sleep(1.5)
+                    tag = json.loads(mb_post({"query": "get_taginfo", "tag": fam.lower(),
+                                              "limit": "1000"}, key))
+                    data = [r for r in tag.get("data") or []
+                            if (r.get("signature") or "").lower().startswith(fam.lower())]
+                    if data:
+                        resp = {"query_status": "ok", "data": data}
+                        info["note"] = ("found by tag; signature(s) "
+                                        + ", ".join(sorted({r["signature"] for r in data})[:3]))
             except Exception as e:
                 info["errors"].append(f"query failed: {type(e).__name__}")
                 continue

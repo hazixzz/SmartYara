@@ -39,7 +39,7 @@ DEFAULT_CONFIGS = ["gemini:structured:rag", "gemini:structured:norag",
 CLEAN_SETS = ["clean:windows", "clean:linux"]
 
 RESULT_COLUMNS = [
-    "family", "input", "config", "run", "generated_by", "compiled", "env1_status",
+    "family", "input", "config", "run", "generated_by", "compiled", "env1_status", "env1_fails",
     "confidence", "target_type", "target_family", "n_strong", "n_medium", "n_weak",
     "companion_rule", "n_test", "tp", "fn", "recall", "precision", "fp_other", "fp_clean",
     "n_test_confirmed", "tp_confirmed", "recall_confirmed", "fp_other_confirmed",
@@ -226,6 +226,8 @@ def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_r
               " | Reference (all family rules) | Reference (best single rule) |",
               "|---|" + "---|" * (len(configs) + 2)]
         for fam in dataset_info["families"]:
+            if not any(r["family"] == fam for r in sub):
+                continue
             cells = []
             for cfg_name in configs:
                 rs = [r for r in sub if r["family"] == fam and r["config"] == cfg_name]
