@@ -627,6 +627,49 @@ def test_cluster_rules_are_scored_as_one_detector():
     assert (m["eff_tp"], m["eff_recall"], m["eff_fp_clean"]) == (2, 0.5, 0)   # c3 is blocked
     assert m["env1_status"] == "warn" and "1 of 3" in m["env1_fails"]
 
+def test_dataset_evaluation_defaults_to_clusters_with_a_five_sample_pool():
+    saved = {k: os.environ.pop(k, None) for k in ("DATASET_TRAIN_MODE", "DATASET_TRAIN_K")}
+    try:
+        assert dl.train_mode() == "clusters" and dl.train_k() == 5
+        assert dl.train_k("k") == 3
+        os.environ["DATASET_TRAIN_MODE"] = "k"
+        assert dl.train_mode() == "k" and dl.train_k() == 3
+        os.environ["DATASET_TRAIN_K"] = "4"
+        assert dl.train_k() == 4
+        os.environ["DATASET_TRAIN_MODE"] = "nonsense"
+        assert dl.train_mode() == "clusters"
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+    # the default split's test set is the comparison's test set
+    es = dl.experiment_split(MANIFEST, "FamA", 5, seed=7)
+    assert dl.split_samples(MANIFEST, k=5, seed=7)["FamA"]["test"] == es["test"]
+    assert "DATASET_TRAIN_MODE" not in open(os.path.join(BACKEND, "main.py")).read()  # uploads untouched
+
+def test_final_comparison_decision_needs_every_run_and_zero_fp():
+    _rde()
+    import final_comparison as fc
+    def rows(k3, cl, fp=0):
+        out = []
+        for run, (a, b) in enumerate(zip(k3, cl), 1):
+            for fam in ("A", "B"):
+                out.append({"family": fam, "variant": "k3", "run": run, "eff_recall": a,
+                            "eff_fp_clean": 0, "eff_fp_other": 0})
+                out.append({"family": fam, "variant": "clusters", "run": run, "eff_recall": b,
+                            "eff_fp_clean": fp if (run == 2 and fam == "A") else 0,
+                            "eff_fp_other": 0})
+        return out
+    assert fc.decide(rows([0.1, 0.1, 0.1], [0.2, 0.3, 0.2]), ["A", "B"])["switch_default"]
+    d = fc.decide(rows([0.1, 0.2, 0.1], [0.2, 0.2, 0.3]), ["A", "B"])   # a tie in run 2
+    assert not d["clusters_beats_k3_every_run"] and not d["switch_default"]
+    d = fc.decide(rows([0.1, 0.1, 0.1], [0.2, 0.3, 0.2], fp=1), ["A", "B"])
+    assert d["clusters_beats_k3_every_run"] and not d["switch_default"]
+    # a family missing from a run counts as 0 in that run's macro average
+    assert fc.macro_per_run([{"family": "A", "variant": "k3", "run": 1, "eff_recall": 0.4}],
+                            ["A", "B"], "k3", "eff_recall") == [0.2]
+
 def test_ioc_linked_to_many_families_is_shared_not_another_family():
     from intel import ti
     def found(*fams):
