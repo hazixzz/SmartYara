@@ -1,0 +1,486 @@
+"""Phase 3D tests: the labelled-dataset evaluation and the dataset test of a
+rule in the Kali lab. Run from backend/: python test_phase3d.py (or pytest).
+No network and no SSH: the Kali side is mocked; nothing here touches a sample."""
+import asyncio, json, os, sqlite3, subprocess, sys, tempfile
+from cryptography.fernet import Fernet
+
+BACKEND = os.path.dirname(os.path.abspath(__file__))
+TMP = tempfile.mkdtemp()
+BENIGN_DIR = os.path.join(TMP, "benign")
+os.makedirs(BENIGN_DIR)
+os.environ.update({
+    "DB_PATH": os.path.join(TMP, "test.db"),
+    "UPLOAD_DIR": os.path.join(TMP, "uploads"),
+    "GCP_NLP_API_KEY": "", "GEMINI_API_KEY": "", "ADMIN_PASSWORD": "",
+    "SECRET_KEY": "test-secret-key-for-phase3d-tests-only-0123456789",
+    "UPLOAD_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+    "RAG_ENABLED": "false", "STRUCTURED_OUTPUT": "true", "STRING_TIERS": "true",
+    "BENIGN_DIR": BENIGN_DIR, "TI_ENABLED": "false", "OLLAMA_ENABLED": "true",
+    "LOGIN_RATE_LIMIT": "1000/minute", "REGISTER_RATE_LIMIT": "1000/minute",
+    "UPLOAD_RATE_LIMIT": "1000/minute", "INTEL_REFRESH_RATE_LIMIT": "1000/minute",
+    "VALIDATE_RATE_LIMIT": "1000/minute",
+    # a lab config that exists only for these tests (SSH is mocked)
+    "KALI_HOST": "192.168.150.30", "KALI_USER": "tester", "KALI_SSH_KEY": "C:/nokey",
+    "LAB_SUBNET": "192.168.150.0/24",
+})
+sys.path.insert(0, BACKEND)
+sys.path.insert(0, os.path.join(BACKEND, "eval", "dataset"))
+os.chdir(TMP)
+import main
+import yara
+from intel import attack, confidence
+from validation import env1, kali, sample_scan
+from validation.benign_scan import BenignCorpus
+import dataset_lib as dl
+import kali_tool as kt
+from fastapi.testclient import TestClient
+
+attack._index_cache[attack.INDEX_PATH] = {"attack_version": "test", "software": {},
+                                          "techniques": {}}
+with open(os.path.join(BENIGN_DIR, "clean0.dll"), "wb") as f:
+    f.write(b"MZ" + b"\0" * 100 + b"harmless text")
+main.BENIGN = BenignCorpus(BENIGN_DIR, main.DB_PATH)
+
+# ── 1. safety: the lab subnet ────────────────────────────────────────────────
+def test_subnet_check_refuses_targets_outside_the_lab():
+    kali.check_target("192.168.150.30", "192.168.150.0/24")          # inside: fine
+    for host, subnet in [("192.168.1.30", "192.168.150.0/24"),      # other network
+                         ("kali.example.com", "192.168.150.0/24"),  # host names refused
+                         ("8.8.8.8", "8.8.8.0/24"),                 # public network
+                         ("10.0.0.5", "10.0.0.0/8"),                # too large
+                         ("192.168.150.30", ""),                    # no subnet
+                         ("192.168.150.30", "not-a-net")]:
+        try:
+            kali.check_target(host, subnet)
+            raise AssertionError(f"{host} in {subnet} should be refused")
+        except kali.LabSafetyError:
+            pass
+
+def test_no_ssh_is_started_for_a_target_outside_the_subnet():
+    started = []
+    original = subprocess.run
+    subprocess.run = lambda *a, **k: started.append(a) or original(["cmd", "/c", "exit 0"])
+    try:
+        bad = kali.LabConfig(host="192.168.1.30", user="u", key="k", subnet="192.168.150.0/24")
+        for call in (lambda: kali.run(bad, "echo"), lambda: kali.tool(bad, "manifest"),
+                     lambda: sample_scan.dataset_test("rule r { condition: true }", "X", bad)):
+            try:
+                call()
+                raise AssertionError("should refuse")
+            except kali.LabSafetyError as e:
+                assert "outside LAB_SUBNET" in str(e)
+    finally:
+        subprocess.run = original
+    assert started == []
+
+def test_kali_tool_checks_its_own_address_too():
+    original = kt.own_addresses
+    try:
+        kt.own_addresses = lambda: ["127.0.0.1", "192.168.150.30"]
+        kt.check_lab("192.168.150.0/24")
+        kt.own_addresses = lambda: ["127.0.0.1", "10.1.2.3"]
+        for subnet in ("192.168.150.0/24", ""):
+            try:
+                kt.check_lab(subnet)
+                raise AssertionError("should refuse")
+            except SystemExit as e:
+                assert "refusing" in str(e)
+    finally:
+        kt.own_addresses = original
+
+# ── 2. train/test split ──────────────────────────────────────────────────────
+MANIFEST = ([{"sha256": f"a{i:02d}", "family": "FamA"} for i in range(10)] +
+            [{"sha256": f"b{i:02d}", "family": "FamB"} for i in range(5)] +
+            [{"sha256": "c00", "family": "FamC"}, {"sha256": "c01", "family": "FamC"}])
+
+def test_split_is_deterministic_and_train_never_in_test():
+    one = dl.split_samples(MANIFEST, k=3, seed=7)
+    two = dl.split_samples(list(reversed(MANIFEST)), k=3, seed=7)
+    assert one == two                                    # same input -> same split
+    assert one != dl.split_samples(MANIFEST, k=3, seed=8)  # the seed matters
+    for fam, part in one.items():
+        assert not set(part["train"]) & set(part["test"])
+        everything = {r["sha256"] for r in MANIFEST if r["family"] == fam}
+        assert set(part["train"]) | set(part["test"]) == everything
+    assert len(one["FamA"]["train"]) == 3 and len(one["FamA"]["test"]) == 7
+    assert len(one["FamC"]["train"]) == 1 and len(one["FamC"]["test"]) == 1   # >= 1 test
+
+def test_split_prefers_label_confirmed_samples_for_training():
+    confirmed = {"a07", "a08", "a09", "b04"}
+    sp = dl.split_samples(MANIFEST, k=3, seed=7, confirmed=confirmed)
+    assert set(sp["FamA"]["train"]) == {"a07", "a08", "a09"}
+    assert "b04" in sp["FamB"]["train"] and len(sp["FamB"]["train"]) == 3
+
+# ── 3. strings artifact ──────────────────────────────────────────────────────
+def test_shared_strings_keep_only_strings_in_two_or_more_samples():
+    samples = [{"Global\\MyMutex_77": {"ascii"}, "http://c2.example/gate.php": {"ascii"},
+                "OnlyInOne_abc": {"ascii"}},
+               {"Global\\MyMutex_77": {"wide"}, "http://c2.example/gate.php": {"ascii"}},
+               {"http://c2.example/gate.php": {"ascii"}, "AlsoOnlyOnce": {"wide"}}]
+    shared = kt.shared_strings(samples, 2)
+    assert set(shared) == {"Global\\MyMutex_77", "http://c2.example/gate.php"}
+    assert shared["Global\\MyMutex_77"] == {"count": 2, "enc": ["ascii", "wide"]}
+    assert shared["http://c2.example/gate.php"]["count"] == 3
+
+def test_noise_strings_are_dropped_and_real_ones_kept():
+    keep = ["Global\\MyMutex_77", "http://c2.example/gate.php", "CreateRemoteThread",
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Run", "SELECT * FROM logins",
+            "Restore-My-Files.txt", "ProcessHollowing"]
+    drop = ["AAAAAAAA", "D$4QRPj", "tAhQjK", "!@#$%^&*()", "xyz12", "qwrtpsdfgh"]
+    assert all(kt.is_useful_string(s) for s in keep), [s for s in keep if not kt.is_useful_string(s)]
+    assert not any(kt.is_useful_string(s) for s in drop), [s for s in drop if kt.is_useful_string(s)]
+
+def test_index_filter_drops_strings_found_in_clean_files():
+    clean = os.path.join(TMP, "index")
+    os.makedirs(clean, exist_ok=True)
+    with open(os.path.join(clean, "a.dll"), "wb") as f:      # one ascii, one UTF-16
+        f.write(b"MZ..GetProcAddress..." + "Microsoft Corporation".encode("utf-16-le"))
+    files = [os.path.join(clean, n) for n in os.listdir(clean)]
+    def scan(source):
+        rules = yara.compile(source=source)
+        return {m.rule for p in files for m in rules.match(filepath=p)}
+    values = ["GetProcAddress", "MICROSOFT CORPORATION", "Global\\MyMutex_77",
+              'quote"and\\slash']
+    kept, dropped = kt.index_filter(values, scan)
+    assert kept == ["Global\\MyMutex_77", 'quote"and\\slash'] and dropped == 2
+
+def test_artifact_has_strings_and_family_only_as_suspected():
+    info = {"samples": [{"file_magic": "PE32 executable (GUI) Intel 80386, for MS Windows",
+                         "size": 120_000}] * 3,
+            "shared_total": 50, "dropped_in_index": 10,
+            "candidates": [
+                {"value": "Global\\MyMutex_77", "count": 3, "enc": ["ascii"]},
+                {"value": "http://abcdefghijklmnop.onion/chat", "count": 2, "enc": ["wide"]},
+                {"value": "CreateRemoteThread", "count": 3, "enc": ["ascii"]},
+                {"value": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                 "count": 3, "enc": ["ascii"]}]}
+    text, stats = dl.build_artifact("FamA", info, k=3)
+    assert "Suspected family: FamA" in text and text.count("FamA") == 1
+    assert "PE32 executable" in text and "File sizes: 117 KB to 117 KB" in text
+    assert "Global\\MyMutex_77" in text and "abcdefghijklmnop.onion" in text
+    assert "e3b0c442" not in text                       # hashes never go in
+    assert stats["in_artifact"] == 3 and stats["dropped_in_index"] == 10
+    from intel.filetype import detect_target_type
+    assert detect_target_type([], text)["type"] == "windows_pe"
+
+def test_pick_varied_prefers_different_dates_and_the_main_file_type():
+    recs = ([{"sha256_hash": f"x{i}", "file_type": "exe", "first_seen": "2024-01-01 10:00:00"}
+             for i in range(10)] +
+            [{"sha256_hash": f"y{i}", "file_type": "exe", "first_seen": f"2024-0{i + 2}-15 10:00"}
+             for i in range(5)] +
+            [{"sha256_hash": "z", "file_type": "elf", "first_seen": "2024-09-01"}])
+    picked = kt.pick_varied(recs, 6)
+    assert len(picked) == 6 and all(r["file_type"] == "exe" for r in picked)
+    assert len({r["first_seen"][:10] for r in picked}) == 6      # 6 different dates
+
+# ── 4. metrics ───────────────────────────────────────────────────────────────
+def H(set_, file, rule, strings=(), ns="g0"):
+    return {"set": set_, "file": file, "ns": ns, "rule": rule, "strings": list(strings)}
+
+def test_metrics_recall_precision_and_false_positives():
+    hits = [H("family:FamA", "a01", "Main", ["s_strong_1"]),
+            H("family:FamA", "a02", "Main", ["s_strong_1", "s_med_1"]),
+            H("family:FamA", "a03", "Main_Note", ["s_note"]),       # companion only
+            H("family:FamB", "b00", "Main", ["s_med_1"]),           # other family
+            H("clean:windows", "x.dll", "Main_Note", ["s_note"]),   # clean file
+            H("family:FamA", "a01", "Main", ["s_strong_1"], ns="other")]
+    m = sample_scan.compute_metrics(hits, positives=["a01", "a02", "a03", "a04"],
+                                    others=["b00", "b01"], n_clean=10, ns="g0",
+                                    detect_rules=["Main"])
+    assert (m["tp"], m["fn"], m["recall"]) == (2, 2, 0.5)
+    assert (m["fp_other"], m["fp_clean"]) == (1, 1) and m["fp_clean_files"] == ["x.dll"]
+    assert m["precision"] == round(2 / 4, 4)
+    assert m["strings_tp"] == {"Main:s_strong_1": 2, "Main:s_med_1": 1}
+    any_rule = sample_scan.compute_metrics(hits, positives=["a01", "a02", "a03", "a04"],
+                                           others=["b00"], n_clean=10, ns="g0")
+    assert any_rule["tp"] == 3
+    empty = sample_scan.compute_metrics([], positives=[], others=[], n_clean=0)
+    assert empty["recall"] is None and empty["precision"] is None
+
+def test_dataset_status_thresholds():
+    base = {"n_positive": 10, "n_other": 20, "n_clean": 100, "fp_other": 0, "fp_clean": 0}
+    assert sample_scan.dataset_status({**base, "tp": 7, "recall": 0.7}, "F")[0] == "pass"
+    assert sample_scan.dataset_status({**base, "tp": 6, "recall": 0.6}, "F")[0] == "warn"
+    st, why = sample_scan.dataset_status({**base, "tp": 9, "recall": 0.9, "fp_other": 1}, "F")
+    assert st == "warn" and "other families" in why
+    st, why = sample_scan.dataset_status({**base, "tp": 10, "recall": 1.0, "fp_clean": 1}, "F")
+    assert st == "fail" and "clean" in why
+    st, why = sample_scan.dataset_status({}, "F")
+    assert st == "warn" and "no samples for F" in why
+    assert sample_scan.dataset_status({**base, "tp": 6, "recall": 0.6}, "F", 0.5)[0] == "pass"
+
+def test_yara_cli_output_parsing():
+    lines = ["g001:Main /dev/shm/smartyara-x/a01\n", "0x10:$s_strong_1: abc\n",
+             "0x20:$s_strong_1: abc\n", "0x30:$s_med_2: def\n",
+             "g001:Main_Note /opt/clean/windows/some file.dll\n",
+             "g002:Other /dev/shm/smartyara-x/a01\n"]
+    hits = kt.parse_yara_output(lines, True)
+    assert hits[("/dev/shm/smartyara-x/a01", "g001:Main")] == {"s_strong_1", "s_med_2"}
+    assert hits[("/opt/clean/windows/some file.dll", "g001:Main_Note")] == set()
+    assert ("/dev/shm/smartyara-x/a01", "g002:Other") in hits
+
+def test_reference_rules_are_found_by_family_name_generically():
+    assert dl.rule_matches_family("DITEKSHEN_MALWARE_Win_AgentTeslaV3", "AgentTesla")
+    assert dl.rule_matches_family("MALPEDIA_Win_Agent_Tesla_Auto", "AgentTesla")
+    assert dl.rule_matches_family("SIGNATURE_BASE_MAL_RedLine_Stealer", "RedLineStealer")
+    assert dl.rule_matches_family("ELASTIC_Linux_Trojan_Mirai_1", "Mirai")
+    assert not dl.rule_matches_family("SIGNATURE_BASE_Red_Team_Tool", "RedLineStealer")
+    assert not dl.rule_matches_family("SIGNATURE_BASE_Win_Generic_Agent", "AgentTesla")
+    labels = dl.label_results([H("family:FamA", "a01", "VENDOR_FamA_Loader", ns="ref"),
+                               H("family:FamA", "a02", "VENDOR_FamB_Bot", ns="ref")],
+                              [{"sha256": "a01", "family": "FamA"},
+                               {"sha256": "a02", "family": "FamA"}])
+    assert labels["a01"]["confirmed"] and not labels["a02"]["confirmed"]
+    assert labels["a02"]["other_rules"] == ["VENDOR_FamB_Bot"]
+
+def test_eval_main_vs_companion_and_kind_contribution():
+    sys.path.insert(0, os.path.join(BACKEND, "eval"))
+    import run_dataset_eval as rde
+    rule = ('rule Fam_Main { strings: $s_strong_1 = "Global\\\\Mx_1" $s_med_1 = '
+            '"http://abc.example/x" condition: any of them }\n'
+            'rule Fam_Main_RansomNote { strings: $s_strong_1 = "Restore-My-Files.txt" '
+            'condition: any of them }')
+    hits = [H("family:FamA", "a01", "Fam_Main", ["s_strong_1", "s_med_1"]),
+            H("family:FamA", "a02", "Fam_Main", ["s_strong_1"]),
+            H("family:FamA", "a03", "Fam_Main_RansomNote", ["s_strong_1"]),
+            H("clean:linux", "libz.so", "Fam_Main", ["s_med_1"])]
+    r = rde.evaluate_rule(hits, "g0", rule, test=["a01", "a02", "a03", "a04"],
+                          others=["b00"], confirmed={"a01", "a04"}, n_clean=5)
+    assert (r["tp"], r["recall"], r["fp_clean"]) == (2, 0.5, 1)
+    assert (r["tp_confirmed"], r["n_test_confirmed"]) == (1, 2)
+    assert r["companion_tp"] == 1 and r["companion_fp"] == 0 and r["any_rule_tp"] == 3
+    strings = rde.rule_strings(rule)
+    assert [(s["role"], s["kind"], s["tier"]) for s in strings] == [
+        ("main", "mutex", "strong"), ("main", "url", "medium"),
+        ("companion", "file_name", "strong")]
+    row = {"family": "FamA", "_ns": "g0", "_main": "Fam_Main", **r}
+    srows = [{**s, "string_id": s["id"], "_ns": "g0",
+              "tp_samples": r["_strings_tp"].get(f"{s['rule']}:{s['id']}", 0),
+              "fp_matches": r["_strings_fp"].get(f"{s['rule']}:{s['id']}", 0)} for s in strings]
+    kinds = {k["kind"]: k for k in rde.kind_contribution(hits, [row], srows,
+                                                        {"FamA": ["a01", "a02", "a03", "a04"]})}
+    assert kinds["mutex"]["detection_share"] == 1.0 and kinds["url"]["detection_share"] == 0.5
+    assert kinds["url"]["fp_matches"] == 1 and "file_name" not in kinds   # companion excluded
+
+# ── 5. checklist row and 6. confidence ───────────────────────────────────────
+def test_checklist_dataset_row():
+    row = env1.dataset_row(None)
+    assert row["status"] == "warn" and "not run yet" in row["reason"]
+    for status in ("pass", "warn", "fail"):
+        row = env1.dataset_row({"status": status, "reason": f"r-{status}",
+                                "metrics": {"tp": 1, "recall": 0.5}})
+        assert row["status"] == status and row["reason"] == f"r-{status}"
+        assert row["label"] == "Tested on labelled dataset" and row["metrics"]["tp"] == 1
+
+def test_confidence_high_with_a_passing_dataset_test():
+    good = dict(n_strong_medium=5, ti_verified=1, benign_hits=0, static_ok=True)
+    assert confidence.calibrate(**good)[0] == "medium"
+    level, why = confidence.calibrate(**good, dataset_status="pass")
+    assert level == "high" and "labelled-dataset" in why
+    level, why = confidence.calibrate(**good, dataset_status="warn")
+    assert level == "medium" and "did not pass" in why
+    assert confidence.calibrate(**good, dataset_status="fail")[0] == "low"
+    # the other conditions are still required
+    assert confidence.calibrate(**{**good, "ti_verified": 0}, dataset_status="pass")[0] == "medium"
+    assert confidence.calibrate(**{**good, "n_strong_medium": 2},
+                                dataset_status="pass")[0] == "medium"
+
+# ── 7/8. through the API: unreachable Kali, success, ownership ───────────────
+class FakeOllama:
+    async def __call__(self, model, system, prompt, schema=None):
+        return json.dumps({
+            "rule_name": "ZxLoader_Injector", "description": "test loader",
+            "threat_level": "high", "rationale": "test", "target_family": "",
+            "condition": {"type": "n_of", "n": 2},
+            "strings": [{"id": "a", "kind": "text", "value": "loader_zx81.exe"},
+                        {"id": "b", "kind": "text", "value": "Global\\ZxMutex_9917"},
+                        {"id": "c", "kind": "text", "value": "zx-c2-update.top"},
+                        {"id": "d", "kind": "text", "value": "CreateRemoteThread"}]}), ""
+main._call_ollama = FakeOllama()
+client = TestClient(main.app)
+ARTIFACT = ("Sandbox report (synthetic). File type: PE32 executable\n"
+            "Process: loader_zx81.exe\nMutex: Global\\ZxMutex_9917\n"
+            "VirtualAllocEx, WriteProcessMemory, CreateRemoteThread into explorer.exe\n"
+            "GET http://zx-c2-update.top/gate.php\n")
+
+def login(username, admin=False):
+    client.post("/auth/register", json={"username": username, "password": "pw"})
+    if admin:
+        conn = sqlite3.connect(main.DB_PATH)
+        conn.execute("UPDATE users SET role='admin' WHERE username=?", (username,))
+        conn.commit()
+        conn.close()
+    r = client.post("/auth/login", data={"username": username, "password": "pw"})
+    return {"Authorization": "Bearer " + r.json()["access_token"]}
+
+A, B, ADMIN = login("alice3d"), login("bob3d"), login("root3d", admin=True)
+
+def new_rule(headers=A):
+    r = client.post("/artifacts/upload", headers=headers,
+                    files={"file": ("report.txt", ARTIFACT.encode())})
+    assert r.status_code == 200, r.text
+    return r.json()["rule_id"]
+
+def audits(action):
+    conn = sqlite3.connect(main.DB_PATH)
+    rows = conn.execute("SELECT details FROM audit_logs WHERE action=? ORDER BY id",
+                        (action,)).fetchall()
+    conn.close()
+    return [json.loads(r[0]) for r in rows]
+
+class FakeKali:
+    """Stands in for validation.kali's SSH functions."""
+    def __init__(self, rule_name, detected=("a1", "a2", "a3"), clean_hits=()):
+        self.rule_name, self.detected, self.clean_hits = rule_name, detected, clean_hits
+        self.calls = []
+    def tool(self, cfg, command, payload=None, timeout=0, push=True):
+        kali.check_target(cfg.host, cfg.subnet)
+        self.calls.append(command)
+        if command == "manifest":
+            return {"rows": [{"sha256": f"a{i}", "family": "ZxLoader"} for i in range(1, 5)]
+                    + [{"sha256": "o1", "family": "Other"}]}
+        assert command == "scan" and payload["clean"] == ["clean:windows", "clean:linux"]
+        hits = [H("family:ZxLoader", s, self.rule_name, ["s_strong_1"], ns="r")
+                for s in self.detected]
+        hits += [H("clean:windows", f, self.rule_name, ["s_med_1"], ns="r")
+                 for f in self.clean_hits]
+        return {"bad_rules": [], "files": {"family:ZxLoader": 4, "family:Other": 1,
+                                           "clean:windows": 100, "clean:linux": 50},
+                "hits": hits}
+    def put_text(self, cfg, path, text):
+        self.calls.append("put")
+    def run(self, cfg, command, stdin=None, timeout=0):
+        self.calls.append("run")
+
+def patched(fake):
+    saved = (kali.tool, kali.put_text, kali.run)
+    kali.tool, kali.put_text, kali.run = fake.tool, fake.put_text, fake.run
+    return saved
+
+def restore(saved):
+    kali.tool, kali.put_text, kali.run = saved
+
+def rule_name_of(rid):
+    conn = sqlite3.connect(main.DB_PATH)
+    text = conn.execute("SELECT rule_text FROM yara_rules WHERE id=?", (rid,)).fetchone()[0]
+    conn.close()
+    return sample_scan.rule_names(text)[0]
+
+def test_kali_unreachable_gives_a_clear_error_and_breaks_nothing():
+    rid = new_rule()
+    original = subprocess.run
+    def fake_run(args, **kw):
+        assert args[0] == "ssh" and "BatchMode=yes" in args
+        return subprocess.CompletedProcess(args, 255, b"",
+                                           b"ssh: connect to host 192.168.150.30 port 22: "
+                                           b"Connection timed out\r\n")
+    subprocess.run = fake_run
+    try:
+        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=ZxLoader",
+                        headers=A)
+    finally:
+        subprocess.run = original
+    assert r.status_code == 503, r.text
+    assert "unreachable" in r.json()["detail"] and "VM running" in r.json()["detail"]
+    assert audits("rule_validate_failed")[-1]["environment"] == "dataset"
+    v = client.get(f"/rules/{rid}/validation", headers=A)     # the rest still works
+    assert v.status_code == 200 and v.json()["dataset"] is None
+    assert client.post(f"/rules/{rid}/validate", headers=A).status_code == 200
+
+def test_dataset_validation_is_stored_and_feeds_checklist_and_confidence():
+    rid = new_rule()
+    fake = FakeKali(rule_name_of(rid))
+    saved = patched(fake)
+    try:
+        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=zxloader",
+                        headers=A)
+    finally:
+        restore(saved)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    ds = body["dataset"]
+    assert ds["status"] == "pass" and ds["dataset_family"] == "ZxLoader"
+    assert ds["metrics"]["recall"] == 0.75 and ds["metrics"]["fp_clean"] == 0
+    assert "strings_tp" not in ds["metrics"]
+    row = next(x for x in body["checklist"] if x["id"] == "dataset")
+    assert row["status"] == "pass" and "75%" in row["reason"]
+    assert "put" in fake.calls and fake.calls.count("scan") == 1
+    conn = sqlite3.connect(main.DB_PATH)
+    envs = [x[0] for x in conn.execute("SELECT environment FROM rule_validations WHERE "
+                                       "rule_id=? ORDER BY id", (rid,))]
+    conn.close()
+    assert envs[-2:] == ["dataset", "env1"]       # env1 re-ran with the dataset result
+    logged = audits("rule_validate")[-1]
+    assert logged["environment"] == "dataset" and logged["recall"] == 0.75
+    # no verified threat intel here, so still not high, but the dataset is no longer missing
+    assert "did not pass" not in body["report"]["confidence"]["reason"]
+    assert "not tested in the SIEM lab" not in body["report"]["confidence"]["reason"]
+
+def test_dataset_fp_on_clean_fails_and_lowers_confidence():
+    rid = new_rule()
+    saved = patched(FakeKali(rule_name_of(rid), clean_hits=("x.dll",)))
+    try:
+        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=ZxLoader",
+                        headers=A)
+    finally:
+        restore(saved)
+    body = r.json()
+    assert body["dataset"]["status"] == "fail"
+    assert next(x for x in body["checklist"] if x["id"] == "dataset")["status"] == "fail"
+    assert body["report"]["confidence"]["level"] == "low"
+
+def test_no_samples_for_the_family_is_a_warning():
+    rid = new_rule()
+    saved = patched(FakeKali(rule_name_of(rid)))
+    try:
+        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=Nothing",
+                        headers=A)
+    finally:
+        restore(saved)
+    row = next(x for x in r.json()["checklist"] if x["id"] == "dataset")
+    assert row["status"] == "warn" and "no samples for Nothing" in row["reason"]
+
+def test_ownership_404_admin_allowed_and_bad_environment():
+    rid = new_rule(A)
+    saved = patched(FakeKali(rule_name_of(rid)))
+    try:
+        r = client.post(f"/rules/{rid}/validate?environment=dataset", headers=B)
+        assert r.status_code == 404
+        assert client.post(f"/rules/{rid}/validate", headers=ADMIN).status_code == 404  # env1
+        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=ZxLoader",
+                        headers=ADMIN)
+        assert r.status_code == 200, r.text
+    finally:
+        restore(saved)
+    assert client.post(f"/rules/{rid}/validate?environment=wazuh", headers=A).status_code == 400
+
+def test_stale_dataset_result_is_ignored_after_an_edit():
+    rid = new_rule()
+    saved = patched(FakeKali(rule_name_of(rid)))
+    try:
+        client.post(f"/rules/{rid}/validate?environment=dataset&family=ZxLoader", headers=A)
+    finally:
+        restore(saved)
+    text = client.get(f"/rules/{rid}/versions/1", headers=A).json()["rule_text"]
+    r = client.put(f"/rules/{rid}", headers=A,
+                   json={"rule_text": text.replace("and 2 of them", "and 3 of them")})
+    assert r.status_code == 200, r.text
+    v = client.get(f"/rules/{rid}/validation", headers=A).json()
+    assert v["dataset"] is None
+    assert next(x for x in v["checklist"] if x["id"] == "dataset")["status"] == "warn"
+
+if __name__ == "__main__":
+    tests = [(n, f) for n, f in sorted(globals().items(), key=lambda kv: kv[0])
+             if n.startswith("test_") and callable(f)]
+    failed = 0
+    for name, fn in tests:
+        try:
+            fn()
+            print(f"PASS {name}")
+        except Exception as e:
+            failed += 1
+            import traceback
+            traceback.print_exc()
+            print(f"FAIL {name}: {e}")
+    print(f"\n{len(tests) - failed}/{len(tests)} passed")
+    sys.exit(1 if failed else 0)

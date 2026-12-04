@@ -284,7 +284,7 @@ def test_confidence_never_high_without_lab_and_self_check_is_info():
 def test_checklist_rows():
     ids = [r["id"] for r in GOOD["checklist"]]
     assert ids == ["compiles", "name_meta", "strings", "condition", "no_fp", "threat_intel",
-                   "mitre", "file_type", "siem_lab"]
+                   "mitre", "file_type", "dataset", "siem_lab"]
     lab = next(r for r in GOOD["checklist"] if r["id"] == "siem_lab")
     assert lab["status"] == "warn" and "not run yet" in lab["reason"]
 
@@ -605,7 +605,7 @@ def test_env1_runs_after_generation_and_after_edit():
     assert up["validation_status"] in ("pass", "warn")
     assert validations(rid) == [(1, "env1", up["validation_status"])]
     v = client.get(f"/rules/{rid}/validation", headers=A).json()
-    assert v["version"] == 1 and v["stale"] is False and len(v["checklist"]) == 9
+    assert v["version"] == 1 and v["stale"] is False and len(v["checklist"]) == 10
     rule = client.get(f"/artifacts/{up['artifact_id']}/rule", headers=A).json()
     assert rule["validation"]["id"] == v["id"]
     edited = client.get(f"/rules/{rid}/versions/1", headers=A).json()["rule_text"].replace(

@@ -396,9 +396,11 @@ def _self_check(rule_text: str, artifact_text: str) -> dict:
 # ── The whole report ─────────────────────────────────────────────────────────
 def run_env1(rule_text: str, *, intel: dict, artifact_text: str = "",
              indicators: Optional[list[dict]] = None, lab: Optional[dict] = None,
-             ti_providers: Optional[dict] = None) -> dict:
+             ti_providers: Optional[dict] = None, dataset: Optional[dict] = None) -> dict:
     """intel: intel.analyze.analyze_rule() output for this rule text.
-    lab: a later SIEM-lab result {"status": "pass"|"fail", ...} or None."""
+    lab: a later SIEM-lab result {"status": "pass"|"fail", ...} or None.
+    dataset: the latest labelled-dataset test of this exact rule text
+    (validation.sample_scan.dataset_test) or None."""
     family = (intel.get("target_family") or {}).get("name")
     checks = []
     py_status, py_reason = compile_yara_python(rule_text)
@@ -482,7 +484,8 @@ def run_env1(rule_text: str, *, intel: dict, artifact_text: str = "",
                         if (s.get("ti") or {}).get("verdict") == "verified_family"),
         benign_hits=len(hits) if scan.get("available") else None,
         static_ok=not failed, static_problems=failed,
-        lab_passed=None if not lab else lab.get("status") == "pass")
+        lab_passed=None if not lab else lab.get("status") == "pass",
+        dataset_status=(dataset or {}).get("status"))
     checks.append(_check("confidence", "Calibrated confidence", "info", reason,
                          {"level": level}))
     checks.append(_self_check(rule_text, artifact_text))
@@ -491,7 +494,10 @@ def run_env1(rule_text: str, *, intel: dict, artifact_text: str = "",
               "confidence": {"level": level, "reason": reason},
               "detected_techniques": (intel.get("mitre") or []),
               "observed_behaviours": (intel.get("observed") or [])}
-    report["checklist"] = checklist_rows(report, lab=lab)
+    if dataset:
+        report["dataset"] = {k: dataset.get(k) for k in ("status", "reason", "dataset_family",
+                                                         "validation_id", "created")}
+    report["checklist"] = checklist_rows(report, lab=lab, dataset=dataset)
     return report
 
 # ── The automated review checklist ───────────────────────────────────────────
@@ -511,8 +517,31 @@ CHECKLIST = [
      [("file_type", None), ("lint", ("encoding",))]),
 ]
 LAB_ROW = ("siem_lab", "Tested in SIEM lab (Ubuntu + Kali)")
+DATASET_ROW = ("dataset", "Tested on labelled dataset")
 
-def checklist_rows(report: dict, lab: Optional[dict] = None) -> list[dict]:
+def dataset_row(dataset: Optional[dict]) -> dict:
+    """The "Tested on labelled dataset" row from a sample_scan.dataset_test()
+    result (pass / warn / fail), or warn when it was never run."""
+    if not dataset:
+        return {"id": DATASET_ROW[0], "label": DATASET_ROW[1], "status": "warn",
+                "reason": "not run yet (Re-test on the labelled dataset in the Kali lab)",
+                "details": []}
+    m = dataset.get("metrics") or {}
+    details = [{"status": dataset.get("status"), "check": "dataset",
+                "reason": dataset.get("reason", "")}]
+    if dataset.get("confirmed_only"):
+        c = dataset["confirmed_only"]
+        details.append({"status": "info", "check": "label-confirmed samples only",
+                        "reason": f"recall {c['recall']:.0%} ({c['tp']}/{c['n_positive']})"
+                        if c.get("recall") is not None else "no confirmed samples"})
+    return {"id": DATASET_ROW[0], "label": DATASET_ROW[1],
+            "status": dataset.get("status") or "warn",
+            "reason": (dataset.get("reason") or "")[:600], "details": details,
+            "metrics": {k: m.get(k) for k in ("tp", "fn", "recall", "precision", "fp_clean",
+                                              "fp_other", "n_positive", "n_other", "n_clean")}}
+
+def checklist_rows(report: dict, lab: Optional[dict] = None,
+                   dataset: Optional[dict] = None) -> list[dict]:
     """[{"id", "label", "status", "reason", "details"}] for the analyst."""
     checks = {c["id"]: c for c in report["checks"]}
     rows = []
@@ -535,6 +564,7 @@ def checklist_rows(report: dict, lab: Optional[dict] = None) -> list[dict]:
                      "reason": "; ".join(p[1] for p in shown)[:600],
                      "details": [{"status": p[0], "check": p[2], "reason": p[1]}
                                  for p in parts]})
+    rows.append(dataset_row(dataset))
     if lab:
         rows.append({"id": LAB_ROW[0], "label": LAB_ROW[1],
                      "status": "pass" if lab.get("status") == "pass" else "fail",

@@ -1,18 +1,37 @@
-"""Test a rule against labelled malware samples (used from Phase 3B).
+"""Test a rule against labelled malware samples (Phase 3D).
 
-Same interface as benign_scan: a folder plus a manifest.json:
-  {"files": [{"name": "abc.bin", "family": "LockBit", "sha256": "..."}, ...]}
-scan_samples() returns per-family detection results. Samples are never
-executed, only read by YARA.
+Two ways:
+  scan_samples(rule_text, folder)    a local folder of files + manifest.json
+                                     (kept for small tests; no real samples)
+  dataset_test(rule_text, family)    the labelled dataset in the Kali lab VM:
+                                     the family's samples, every other
+                                     family's samples and the clean set
+                                     (Windows + Linux), scanned over SSH by
+                                     eval/dataset/kali_tool.py
+
+Samples never leave the Kali VM and are never executed. compute_metrics()
+and dataset_status() are shared with eval/dataset/run_dataset_eval.py.
+
+Checklist row "Tested on labelled dataset":
+  pass  recall >= DATASET_MIN_RECALL (default 0.7), 0 FP on clean files and
+        0 FP on other families
+  warn  not run, no samples for the family, recall below the threshold, or
+        matches on other families' samples
+  fail  any match on a clean file
 """
-import json, os
+import json, os, re, time, uuid
 from collections import defaultdict
 from typing import Optional
 
 import yara
 
 SCAN_TIMEOUT = 10
+DATASET_MIN_RECALL = float(os.getenv("DATASET_MIN_RECALL", "0.7"))
+CLEAN_SETS = ["clean:windows", "clean:linux"]
+LABELS_CACHE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "eval", "dataset", "cache", "labels.json")
 
+# ── local folder (small tests) ───────────────────────────────────────────────
 def load_manifest(folder: str) -> list[dict]:
     path = os.path.join(folder, "manifest.json")
     if not os.path.exists(path):
@@ -51,3 +70,136 @@ def scan_samples(rule_text: str, folder: str, target_family: Optional[str] = Non
         recall = (sum(by_family[f]["detected"] for f in fams) / total) if total else None
     return {"files_scanned": scanned, "by_family": dict(by_family), "detected": detected,
             "missed": missed, "target_family_recall": recall}
+
+# ── metrics (shared with the dataset evaluation) ─────────────────────────────
+def rule_names(rule_text: str) -> list[str]:
+    return re.findall(r"^\s*(?:(?:private|global)\s+)*rule\s+([A-Za-z_]\w*)", rule_text or "",
+                      re.M)
+
+def compute_metrics(hits: list[dict], *, positives: list[str], others: list[str],
+                    n_clean: int, ns: Optional[str] = None,
+                    detect_rules: Optional[list[str]] = None) -> dict:
+    """hits: scan hits [{"set", "file", "ns", "rule", "strings"}].
+    positives: sample ids of the target family that should match (e.g. the
+    test samples). others: sample ids of OTHER families. n_clean: clean files
+    scanned. detect_rules: the rule names whose match counts as a detection
+    (e.g. only the main rule); None = any rule in the namespace. Any rule in
+    the namespace matching a clean file or another family is a false positive."""
+    pos, oth = set(positives), set(others)
+    mine = [h for h in hits if ns is None or h["ns"] == ns]
+    det = [h for h in mine if detect_rules is None or h["rule"] in detect_rules]
+    tp_files = {h["file"] for h in det if h["file"] in pos}
+    fp_other_files = {h["file"] for h in mine if h["file"] in oth}
+    fp_clean_files = sorted({h["file"] for h in mine if h["set"].startswith("clean:")})
+    strings_tp = defaultdict(set)
+    for h in det:
+        if h["file"] in pos:
+            for s in h.get("strings") or []:
+                strings_tp[f"{h['rule']}:{s}"].add(h["file"])
+    strings_fp = defaultdict(int)
+    for h in mine:
+        if h["file"] in oth or h["set"].startswith("clean:"):
+            for s in h.get("strings") or []:
+                strings_fp[f"{h['rule']}:{s}"] += 1
+    tp, fp = len(tp_files), len(fp_other_files) + len(fp_clean_files)
+    return {"n_positive": len(pos), "n_other": len(oth), "n_clean": n_clean,
+            "tp": tp, "fn": len(pos) - tp,
+            "recall": round(tp / len(pos), 4) if pos else None,
+            "fp_other": len(fp_other_files), "fp_clean": len(fp_clean_files),
+            "precision": round(tp / (tp + fp), 4) if (tp + fp) else None,
+            "fp_clean_files": fp_clean_files[:10],
+            "strings_tp": {k: len(v) for k, v in strings_tp.items()},
+            "strings_fp": dict(strings_fp)}
+
+def dataset_status(m: dict, family: Optional[str], min_recall: float = DATASET_MIN_RECALL
+                   ) -> tuple[str, str]:
+    """(pass|warn|fail, reason) for the checklist row."""
+    if not m or not m.get("n_positive"):
+        return "warn", f"no samples for {family or 'this family'} in the labelled dataset"
+    recall = m["recall"] or 0.0
+    summary = (f"recall {recall:.0%} ({m['tp']}/{m['n_positive']} {family} samples), "
+               f"{m['fp_clean']} of {m['n_clean']} clean files, "
+               f"{m['fp_other']} of {m['n_other']} other-family samples")
+    if m["fp_clean"]:
+        return "fail", "matches clean files: " + summary
+    if recall >= min_recall and not m["fp_other"]:
+        return "pass", summary
+    if recall < min_recall:
+        return "warn", f"recall below {min_recall:.0%}: " + summary
+    return "warn", "matches other families' samples: " + summary
+
+# ── the labelled dataset on Kali ─────────────────────────────────────────────
+def dataset_families(manifest: list[dict]) -> dict[str, list[str]]:
+    fams = defaultdict(list)
+    for r in manifest:
+        fams[r["family"]].append(r["sha256"])
+    return dict(fams)
+
+def match_family(family: Optional[str], families: list[str]) -> Optional[str]:
+    from intel.ti import same_family
+    if not family:
+        return None
+    for f in families:
+        if f.lower() == family.lower():
+            return f
+    return next((f for f in families if same_family(f, family)), None)
+
+def load_labels(path: str = LABELS_CACHE) -> dict:
+    """{sha256: {"family", "confirmed"}} from build_dataset.py --label-check."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get("samples", {})
+    except (OSError, ValueError):
+        return {}
+
+def dataset_test(rule_text: str, family: Optional[str], cfg=None,
+                 min_recall: float = DATASET_MIN_RECALL) -> dict:
+    """Scan a rule on Kali against the family's samples, every other family's
+    samples and the clean set. The main (first) rule counts as detection;
+    any rule matching a clean file or another family counts as a false
+    positive. Raises kali.LabError (e.g. KaliUnreachable) on lab problems."""
+    from validation import kali
+    cfg = cfg or kali.LabConfig.from_env()
+    started = time.time()
+    manifest = kali.tool(cfg, "manifest", timeout=120)["rows"]
+    fams = dataset_families(manifest)
+    target = match_family(family, list(fams))
+    names = rule_names(rule_text)
+    report = {"environment": "dataset", "family": family, "dataset_family": target,
+              "families": {f: len(v) for f, v in fams.items()}, "main_rule": names[:1],
+              "min_recall": min_recall}
+    if not target:
+        status, reason = dataset_status({}, family, min_recall)
+        return {**report, "status": status, "reason": reason, "metrics": None,
+                "seconds": round(time.time() - started, 1)}
+    remote = f"{cfg.dataset_dir}/rules/app/{uuid.uuid4().hex}.yar"
+    kali.put_text(cfg, remote, rule_text)
+    try:
+        scan = kali.tool(cfg, "scan", {"rules": [{"ns": "r", "path": remote}],
+                                       "families": "all", "clean": CLEAN_SETS,
+                                       "with_strings": True}, timeout=3600)
+    finally:
+        try:
+            kali.run(cfg, f"rm -f {remote}", timeout=60)
+        except kali.LabError:
+            pass
+    if scan.get("bad_rules"):
+        return {**report, "status": "fail", "metrics": None,
+                "reason": "the rule does not compile with YARA on Kali: "
+                          + scan["bad_rules"][0]["error"][:200],
+                "seconds": round(time.time() - started, 1)}
+    n_clean = sum(n for s, n in scan["files"].items() if s.startswith("clean:"))
+    others = [s for f, v in fams.items() if f != target for s in v]
+    m = compute_metrics(scan["hits"], positives=fams[target], others=others, n_clean=n_clean,
+                        ns="r", detect_rules=names[:1])
+    labels = load_labels()
+    if labels:
+        conf = [s for s in fams[target] if (labels.get(s) or {}).get("confirmed")]
+        if conf:
+            mc = compute_metrics(scan["hits"], positives=conf, others=others, n_clean=n_clean,
+                                 ns="r", detect_rules=names[:1])
+            report["confirmed_only"] = {"n_positive": mc["n_positive"], "tp": mc["tp"],
+                                        "recall": mc["recall"]}
+    status, reason = dataset_status(m, target, min_recall)
+    return {**report, "status": status, "reason": reason, "metrics": m,
+            "seconds": round(time.time() - started, 1)}
