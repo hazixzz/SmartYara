@@ -28,3 +28,11 @@ backend/eval/out/
 # Phase 2C: ATT&CK data and the benign corpus (built locally)
 backend/intel/data/
 backend/benign_corpus/
+
+# Phase 3D: labelled dataset (samples live only in the Kali VM). Never commit
+# manifests/hashes, labels, strings artifacts, reports, results or samples.
+backend/eval/dataset/cache/
+backend/eval/dataset/artifacts/
+backend/eval/dataset/reports/
+backend/eval/dataset/out/
+*.zip
