@@ -333,6 +333,13 @@ python eval/run_eval.py --artifacts path\to\artifacts --benign path\to\clean_fil
   n_warn, n_fail, yara_x_ok, benign_hits, n_strong_medium, has_wide,
   companion_rule, detected_techniques, observed_behaviours, and a second
   summary table.
+- Reproducibility: `--temperature` sets both models' sampling temperature
+  (default **0** in the evaluation; the app keeps 0.2). `--repeat N` runs every
+  configuration N times per artifact (column `run`, rule files `__runN.yar`)
+  and adds a **stability table**: per artifact, the share of runs that agree
+  with the most common string set, condition and detected techniques (100% =
+  every run gave the same rule), e.g.
+  `--configs gemini:structured:rag --repeat 3`.
 
 ---
 
@@ -460,21 +467,34 @@ Editing or restoring a rule re-runs the analysis (TI from the cache only).
   says the GUID is a mutex.
 - **Brittle strings are dropped:** log lines with timestamps or PIDs, strings
   longer than `STRING_MAX_LEN` (80; not URLs, registry keys or paths),
-  sandbox file names containing a hash, random temp names (`73E.tmp`), links
-  to the analysis report. User-profile paths (`C:\Users\Admin\...`) become the
-  file name.
+  sandbox file names containing a hash, file names cut from the sample's own
+  hash (`FE5127.ico` for MD5 `FE51279A...`), random temp names (`73E.tmp`),
+  links to the analysis report. User-profile paths (`C:\Users\Admin\...`)
+  become the file name.
+- **String diversity:** a rule mixes kinds of string, so a variant that
+  changes one kind of IOC (e.g. new onion addresses) is still caught. At most
+  `RULE_MAX_PER_KIND` (2) strings of one kind; onion addresses count as one
+  kind whether written as a URL or a host, and `http://x.onion` next to
+  `x.onion` is one IOC. Every strong candidate whose kind has room, and the best
+  strong/medium candidate of each kind not used yet, are added before topping
+  up; a strong string of a new kind is never left out as "not needed" while
+  `RULE_MAX_STRINGS` isn't reached. The candidates report says
+  "kind cap" / "same indicator" for what was left out.
 - **Weak cap:** at most `RULE_MAX_WEAK` (4) weak strings, never more than
   strong+medium + 2; the most specific are kept. `RULE_MAX_STRINGS` caps the
   total.
-- **Encoding:** text strings of Windows PE and ransom-note rules get
-  `ascii wide` (Windows programs often store text as UTF-16) unless the
+- **Encoding:** text strings of Windows PE, ransom-note and unknown-type rules
+  get `ascii wide` (Windows programs often store text as UTF-16; for an
+  unknown type it costs little) unless the
   artifact names one encoding for that string; `nocase` only for domains,
   URLs, file names/paths, registry keys and extensions.
 - **Companion ransom-note rule:** when the artifact has ransom-note file
   names, onion addresses or note phrases and the main target is a binary,
   `<name>_RansomNote` is added (no PE check, `filesize < 200KB`, ascii wide)
-  from the note-content strings (onions, contact emails, note phrases); it
-  needs at least 2. Both rules are in the same version, exported together in
+  from a mix of note strings: note file names, note phrases, contact e-mails
+  and at most 2 onion addresses (same diversity rules); it needs at least 2
+  strong/medium ones and always uses "2 of them" (the model's N is for the
+  main rule). Both rules are in the same version, exported together in
   one `.yar` and validated separately.
 - **ATT&CK, two lists:** *detected techniques* have their evidence string IN
   the rule and go into `meta.mitre_attack`; *observed behaviours* have
@@ -511,7 +531,7 @@ restore; **Re-validate** (`POST /rules/{id}/validate`) runs it again.
 | Grounding | under half the strings are in the artifact | some strings aren't |
 | Benign scan | any clean-file match (files listed) | no corpus |
 | Threat intel | a string is linked to another family | nothing verifiable (says why) |
-| ATT&CK | a detected technique has no evidence | none detected (observed listed) |
+| ATT&CK | a detected technique has no evidence | no evidence at all: nothing detected and nothing observed. Nothing detected but behaviours observed in the artifact with evidence is a PASS with that note (meta `mitre_attack` stays detected-only) |
 | File type | meta says PE/ELF but no magic check, or a magic check on a note/script | no file type decided |
 | Robustness | – | < 3 strong/medium, or one IOC required on its own |
 | Confidence, self-check | info only | |
@@ -607,6 +627,7 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `BENIGN_DIR` | `backend/benign_corpus` | Clean-file corpus; if missing, the benign checks are skipped |
 | `BENIGN_DROP_THRESHOLD` | `0.05` | Drop strings found in at least this share of clean files |
 | `RULE_MAX_WEAK` / `RULE_MAX_STRINGS` | `4` / `20` | Most weak strings / strings in a rule |
+| `RULE_MAX_PER_KIND` | `2` | Most strings of one kind in a rule (e.g. 2 onion addresses), so rules mix kinds |
 | `RULE_MIN_STRONG_MEDIUM` | `4` | Top a rule up from the artifact's candidates until it has this many strong/medium strings |
 | `STRING_MAX_LEN` | `80` | Longer strings are dropped as brittle (not URLs, registry keys or paths) |
 | `VALIDATE_RATE_LIMIT` | `10/minute` | Per user, for **Re-validate** |

@@ -701,13 +701,14 @@ def test_eval_temperature_and_repeat_stability():
     sig = run_eval.rule_signature(GOOD_RULE)
     assert sig == run_eval.rule_signature(GOOD_RULE.replace("$s_med_1", "$x"))   # ids ignored
     assert sig["condition"].startswith("uint16(0)")
+    assert "CreateRemoteThread" in sig["strings"] and "CreateRemoteThread" not in sig["core_strings"]
     out = os.path.join(TMP, "eval_out")
     try:
         run_eval.main_cli(["--dry-run", "--configs", "template", "--repeat", "2", "--out", out])
         assert main.LLM_TEMPERATURE == 0.0          # the eval default
         summary = open(os.path.join(out, "summary.md"), encoding="utf-8").read()
         assert "temperature 0.0" in summary and "Stability over repeated runs" in summary
-        assert "| template | **average** | | **100%** | **100%** | **100%** |" in summary
+        assert "| template | **average** | | **100%** | **100%** | **100%** | **100%** |" in summary
         assert len(os.listdir(os.path.join(out, "rules"))) == 4   # 2 artifacts x 2 runs
         run_eval.main_cli(["--dry-run", "--configs", "template", "--temperature", "0.7",
                            "--out", out + "2"])
