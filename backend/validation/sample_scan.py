@@ -107,6 +107,9 @@ def compute_metrics(hits: list[dict], *, positives: list[str], others: list[str]
             "recall": round(tp / len(pos), 4) if pos else None,
             "fp_other": len(fp_other_files), "fp_clean": len(fp_clean_files),
             "precision": round(tp / (tp + fp), 4) if (tp + fp) else None,
+            # false-positive RATES: share of the clean files / other-family samples matched
+            "fpr_clean": round(len(fp_clean_files) / n_clean, 5) if n_clean else None,
+            "fpr_other": round(len(fp_other_files) / len(oth), 5) if oth else None,
             "fp_clean_files": fp_clean_files[:10],
             "strings_tp": {k: len(v) for k, v in strings_tp.items()},
             "strings_fp": dict(strings_fp)}
@@ -117,9 +120,12 @@ def dataset_status(m: dict, family: Optional[str], min_recall: float = DATASET_M
     if not m or not m.get("n_positive"):
         return "warn", f"no samples for {family or 'this family'} in the labelled dataset"
     recall = m["recall"] or 0.0
-    summary = (f"recall {recall:.0%} ({m['tp']}/{m['n_positive']} {family} samples), "
+    prec = f"precision {m['precision']:.0%}, " if m.get("precision") is not None else ""
+    fpr = (f" (FPR {100 * m['fpr_clean']:.2f}% clean, {100 * m['fpr_other']:.2f}% other)"
+           if m.get("fpr_clean") is not None and m.get("fpr_other") is not None else "")
+    summary = (f"recall {recall:.0%} ({m['tp']}/{m['n_positive']} {family} samples), {prec}"
                f"{m['fp_clean']} of {m['n_clean']} clean files, "
-               f"{m['fp_other']} of {m['n_other']} other-family samples")
+               f"{m['fp_other']} of {m['n_other']} other-family samples{fpr}")
     if m["fp_clean"]:
         return "fail", "matches clean files: " + summary
     if recall >= min_recall and not m["fp_other"]:
@@ -127,6 +133,29 @@ def dataset_status(m: dict, family: Optional[str], min_recall: float = DATASET_M
     if recall < min_recall:
         return "warn", f"recall below {min_recall:.0%}: " + summary
     return "warn", "matches other families' samples: " + summary
+
+MIN_CLEAN_FOR_LOW = 1000     # clean files a "low (tested)" FP risk needs
+
+def measured_fp_risk(m: dict) -> tuple[str, str]:
+    """FP risk from a MEASURED false-positive rate (dataset or lab test):
+      low     0 clean-file matches over >= 1,000 clean files and 0 other-family matches
+      medium  0 clean-file matches, but fewer clean files or some other-family matches
+      high    any clean-file match"""
+    n_clean, fp_clean, fp_other = m.get("n_clean") or 0, m.get("fp_clean") or 0, m.get("fp_other") or 0
+    rate = (f"{fp_clean} of {n_clean} clean files ({100 * (m.get('fpr_clean') or 0):.2f}%), "
+            f"{fp_other} of {m.get('n_other') or 0} other-family samples "
+            f"({100 * (m.get('fpr_other') or 0):.2f}%)")
+    if fp_clean:
+        return "high", f"tested: matches {rate}"
+    if n_clean >= MIN_CLEAN_FOR_LOW and not fp_other:
+        return "low", f"tested: matches {rate}"
+    why = (f"fewer than {MIN_CLEAN_FOR_LOW} clean files tested" if n_clean < MIN_CLEAN_FOR_LOW
+           else "matches other families' samples")
+    return "medium", f"tested ({why}): matches {rate}"
+
+def fp_risk_label(level: Optional[str], basis: Optional[str]) -> str:
+    """e.g. "low (estimated)" / "low (tested)"."""
+    return f"{level} ({basis or 'estimated'})" if level else ""
 
 # ── the labelled dataset on Kali ─────────────────────────────────────────────
 def dataset_families(manifest: list[dict]) -> dict[str, list[str]]:

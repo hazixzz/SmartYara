@@ -4,24 +4,38 @@ Run from backend/ after build_dataset.py (download, label check, clean set,
 split, artifacts):
   python eval/dataset/run_dataset_eval.py
   python eval/dataset/run_dataset_eval.py --configs gemini:structured:rag --repeat 3
+  python eval/dataset/run_dataset_eval.py --from eval/dataset/out/final [--recheck-env1]
 
 For each family x input x config (x run):
   1. generate the rule with the normal pipeline (threat intel, tiers,
      diversity, Environment 1) via eval/run_eval.py:run_one, at temperature 0
   2. scan it ON KALI with `yara -s` over the family's TEST samples, every
      other family's samples and the clean set (Windows + Linux)
-  3. TP / FN / recall, FP on other families / clean files, precision, and
-     which strings matched; the main rule and the companion (ransom-note)
-     rule are counted separately
+  3. TP / FN / recall, FP on other families / clean files, precision, FP
+     rates, and which strings matched; the main rule and the companion
+     (ransom-note) rule are counted separately
   4. baseline: the family's YARA-Forge reference rules on the same samples
 Inputs: "train" = eval/dataset/artifacts/<family>_train.txt (strings shared by
 the training samples), "report" = eval/dataset/reports/<family>.txt if you
 added a real report (Option A).
 
+Honest metrics: "raw" numbers count every generated rule. "Effective"
+numbers count a rule that Environment 1 FAILs (or that doesn't compile) as
+0 detections and 0 false positives, because the app cannot approve it.
+Macro averages always use the SAME families for every config and the
+reference; a family without a rule (or without a matching reference rule)
+counts as recall 0.
+
+--from DIR rebuilds DIR's results from its saved rules (rules/ + results.csv)
+with a fresh scan on Kali (no new rule generation). --recheck-env1 also re-runs
+Environment 1 on every rule with the current benign corpus (the artifact text
+comes from DIR/artifacts_used/).
+
 Outputs in eval/dataset/out/<timestamp>/ (git-ignored): results.csv,
-per_string_hits.csv, summary.md and rules/. No sample hashes are written.
+per_string_hits.csv, summary.md, rules/, artifacts_used/ and scan.json (scan
+hits; it names samples by hash, so it stays in the git-ignored out folder).
 """
-import argparse, asyncio, csv, os, statistics, sys, time
+import argparse, asyncio, csv, json, os, shutil, statistics, sys, time
 from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,7 +44,7 @@ sys.path.insert(0, os.path.join(BACKEND, "eval"))
 sys.path.insert(0, HERE)
 import run_eval   # noqa: E402  (sets a temporary DB, then imports main)
 import dataset_lib as dl   # noqa: E402
-from validation import kali, sample_scan   # noqa: E402
+from validation import env1, kali, sample_scan   # noqa: E402
 from intel.analyze import parse_rules   # noqa: E402
 
 main = run_eval.main
@@ -39,9 +53,11 @@ DEFAULT_CONFIGS = ["gemini:structured:rag", "gemini:structured:norag",
 CLEAN_SETS = ["clean:windows", "clean:linux"]
 
 RESULT_COLUMNS = [
-    "family", "input", "config", "run", "generated_by", "compiled", "env1_status", "env1_fails",
-    "confidence", "target_type", "target_family", "n_strong", "n_medium", "n_weak",
-    "companion_rule", "n_test", "tp", "fn", "recall", "precision", "fp_other", "fp_clean",
+    "family", "input", "config", "run", "artifact", "generated_by", "compiled", "env1_status",
+    "env1_fails", "env1_status_before", "blocked", "confidence", "target_type", "target_family",
+    "n_strong", "n_medium", "n_weak", "companion_rule", "n_test", "tp", "fn", "recall",
+    "precision", "fp_other", "fp_clean", "n_other", "n_clean", "fpr_clean", "fpr_other",
+    "eff_tp", "eff_recall", "eff_precision", "eff_fp_clean", "eff_fp_other",
     "n_test_confirmed", "tp_confirmed", "recall_confirmed", "fp_other_confirmed",
     "precision_confirmed", "any_rule_tp", "companion_tp", "companion_fp", "fp_clean_files",
     "latency_s", "rule_file", "scan_error"]
@@ -67,6 +83,23 @@ def rule_strings(rule_text: str) -> list[dict]:
                         "kind": "hex" if s.get("type") == "byte" else dl.string_kind(value)})
     return out
 
+def is_blocked(row: dict) -> bool:
+    """The app cannot approve this rule: it doesn't compile or Env1 FAILs it."""
+    compiled = row.get("compiled")
+    if isinstance(compiled, str):
+        compiled = compiled == "True"
+    return (not compiled) or row.get("env1_status") == "fail"
+
+def effective(row: dict) -> dict:
+    """Effective numbers: a blocked rule detects nothing and causes no false
+    positives (it is never deployed); otherwise the raw numbers."""
+    if is_blocked(row):
+        return {"blocked": True, "eff_tp": 0, "eff_recall": 0.0 if row.get("n_test") else None,
+                "eff_precision": None, "eff_fp_clean": 0, "eff_fp_other": 0}
+    return {"blocked": False, "eff_tp": row.get("tp"), "eff_recall": row.get("recall"),
+            "eff_precision": row.get("precision"), "eff_fp_clean": row.get("fp_clean"),
+            "eff_fp_other": row.get("fp_other")}
+
 def evaluate_rule(hits: list[dict], ns: str, rule_text: str, *, test: list[str],
                   others: list[str], confirmed: set, n_clean: int) -> dict:
     """All numbers for one generated rule (hits = the batch scan's hits)."""
@@ -89,6 +122,8 @@ def evaluate_rule(hits: list[dict], ns: str, rule_text: str, *, test: list[str],
         comp_tp, comp_fp = cm["tp"], cm["fp_other"] + cm["fp_clean"]
     return {"n_test": m["n_positive"], "tp": m["tp"], "fn": m["fn"], "recall": m["recall"],
             "precision": m["precision"], "fp_other": m["fp_other"], "fp_clean": m["fp_clean"],
+            "n_other": m["n_other"], "n_clean": m["n_clean"], "fpr_clean": m["fpr_clean"],
+            "fpr_other": m["fpr_other"],
             "n_test_confirmed": mc["n_positive"], "tp_confirmed": mc["tp"],
             "recall_confirmed": mc["recall"], "fp_other_confirmed": mc["fp_other"],
             "precision_confirmed": mc["precision"], "any_rule_tp": any_m["tp"],
@@ -135,7 +170,8 @@ def kind_contribution(hits: list[dict], rows: list[dict], string_rows: list[dict
 def reference_baseline(ref: dict, family: str, split: dict, others: list[str],
                        confirmed: set) -> dict:
     """The family's YARA-Forge rules on the same test samples: all of them
-    together, and the single rule that is best on the TRAINING samples."""
+    together, and the single rule that is best on the TRAINING samples. A
+    family with no matching reference rule gets recall 0 (rules == 0)."""
     hits = [h for h in ref.get("hits") or [] if dl.rule_matches_family(h["rule"], family)]
     n_clean = sum(n for s, n in (ref.get("files") or {}).items() if s.startswith("clean:"))
     test, train = split["test"], set(split["train"])
@@ -151,19 +187,100 @@ def reference_baseline(ref: dict, family: str, split: dict, others: list[str],
         return (tp, -fp, name)
     best = max(names, key=train_score) if names else None
     best_m = (sample_scan.compute_metrics([h for h in hits if h["rule"] == best], positives=test,
-                                          others=others, n_clean=n_clean) if best else None)
+                                          others=others, n_clean=n_clean) if best else union)
     return {"rules": len(names), "union": union, "union_confirmed": union_c, "best": best,
             "best_metrics": best_m}
+
+def group_metrics(hits: list[dict], rows: list[dict], *, test, others, n_clean) -> dict:
+    """Several rules scored as ONE detector (e.g. one rule per variant
+    cluster): a test sample is detected if ANY rule's main rule matches it;
+    any rule matching a clean file or another family is a false positive."""
+    keyed, mains = [], []
+    for r in rows:
+        mains.append(f"{r['_ns']}:{r['_main']}")
+        keyed += [dict(h, rule=f"{h['ns']}:{h['rule']}") for h in hits if h["ns"] == r["_ns"]]
+    return sample_scan.compute_metrics(keyed, positives=test, others=others, n_clean=n_clean,
+                                       detect_rules=mains)
+
+def merge_clusters(rows: list[dict], hits: list[dict], tests: dict, others_of, n_clean: int
+                   ) -> list[dict]:
+    """Rows with a "cluster" number (train-mode clusters) become ONE row per
+    family x input x config x run, scored with group_metrics; effective
+    numbers use only the cluster rules Environment 1 lets through."""
+    out, groups = [], defaultdict(list)
+    for r in rows:
+        if r.get("cluster"):
+            groups[(r["family"], r["input"], r["config"], r["run"])].append(r)
+        else:
+            out.append(r)
+    for (fam, inp, cfg_name, run), rs in groups.items():
+        live = [r for r in rs if r.get("_ns")]
+        allowed = [r for r in live if not is_blocked(r)]
+        kw = dict(test=tests.get(fam, []), others=others_of(fam), n_clean=n_clean)
+        raw, eff = group_metrics(hits, live, **kw), group_metrics(hits, allowed, **kw)
+        statuses = [r.get("env1_status") for r in rs]
+        out.append({
+            "family": fam, "input": inp, "config": cfg_name, "run": run,
+            "artifact": "; ".join(r["artifact"] for r in rs),
+            "generated_by": "; ".join(sorted({r["generated_by"] for r in rs})),
+            "compiled": any(r["compiled"] for r in rs),
+            "env1_status": ("fail" if all(is_blocked(r) for r in rs) else
+                            "pass" if all(s == "pass" for s in statuses) else "warn"),
+            "env1_fails": f"{sum(1 for r in rs if is_blocked(r))} of {len(rs)} cluster rules blocked",
+            "confidence": "; ".join(str(r.get("confidence")) for r in rs),
+            "target_family": rs[0].get("target_family"), "target_type": rs[0].get("target_type"),
+            "n_test": raw["n_positive"], "tp": raw["tp"], "fn": raw["fn"],
+            "recall": raw["recall"], "precision": raw["precision"],
+            "fp_clean": raw["fp_clean"], "fp_other": raw["fp_other"], "n_other": raw["n_other"],
+            "n_clean": raw["n_clean"], "fpr_clean": raw["fpr_clean"],
+            "fpr_other": raw["fpr_other"], "blocked": all(is_blocked(r) for r in rs),
+            "eff_tp": eff["tp"], "eff_recall": eff["recall"], "eff_precision": eff["precision"],
+            "eff_fp_clean": eff["fp_clean"], "eff_fp_other": eff["fp_other"],
+            "rule_file": "; ".join(r["rule_file"] for r in rs),
+            "rule_text": "\n".join(r["rule_text"] for r in rs), "_merged": True})
+    return out
+
+# ── macro averages over a fixed family set ───────────────────────────────────
+def _num(v):
+    if v in (None, ""):
+        return None
+    return float(v)
+
+def family_means(rows: list[dict], families: list[str], key: str,
+                 missing: float | None = 0.0) -> dict[str, float | None]:
+    """{family: mean of key over that family's runs}. A family with no row
+    gets `missing` (0 for recall: no rule = nothing detected)."""
+    out = {}
+    for fam in families:
+        vals = [_num(r.get(key)) for r in rows if r["family"] == fam]
+        vals = [v for v in vals if v is not None]
+        out[fam] = statistics.mean(vals) if vals else (
+            missing if not any(r["family"] == fam for r in rows) else None)
+    return out
+
+def macro(rows: list[dict], families: list[str], key: str,
+          missing: float | None = 0.0) -> tuple[float | None, int]:
+    """Macro average of key over EXACTLY these families (missing ones count
+    as `missing`; families where the value is undefined, e.g. precision with
+    no match, are left out). Returns (mean, number of families used)."""
+    vals = [v for v in family_means(rows, families, key, missing).values() if v is not None]
+    return (statistics.mean(vals) if vals else None), len(vals)
 
 # ── generation + scan ────────────────────────────────────────────────────────
 async def generate(jobs: list[dict], out_dir: str) -> list[dict]:
     rows = []
+    used = os.path.join(out_dir, "artifacts_used")
+    os.makedirs(used, exist_ok=True)
     for j in jobs:
         tag = f"{j['family']} [{j['input']}] :: {j['config']['name']}" + (
             f" (run {j['run']})" if j["repeat"] > 1 else "")
         print(f"[gen] {tag}", flush=True)
+        cl = f"_c{j['cluster']}" if j.get("cluster") else ""
+        art_name = f"{dl.safe_name(j['family'])}_{j['input']}{cl}.txt"
+        with open(os.path.join(used, art_name), "wb") as f:
+            f.write(j["data"])
         r = await run_eval.run_one(j["artifact"], j["data"], j["config"], use_nlp=False)
-        rule_file = (f"{dl.safe_name(j['family'])}__{j['input']}__"
+        rule_file = (f"{dl.safe_name(j['family'])}__{j['input']}{cl}__"
                      f"{j['config']['name'].replace(':', '_')}"
                      f"{'__run' + str(j['run']) if j['repeat'] > 1 else ''}.yar")
         with open(os.path.join(out_dir, "rules", rule_file), "w", encoding="utf-8") as f:
@@ -172,7 +289,8 @@ async def generate(jobs: list[dict], out_dir: str) -> list[dict]:
               f"{r.get('env1_status')}, confidence={r.get('confidence')}, "
               f"{r['latency_s']}s", flush=True)
         rows.append({"family": j["family"], "input": j["input"], "config": j["config"]["name"],
-                     "run": j["run"], "rule_file": rule_file, **r})
+                     "run": j["run"], "artifact": art_name, "rule_file": rule_file,
+                     "cluster": j.get("cluster") or 0, **r})
     return rows
 
 def scan_on_kali(c, rows: list[dict], stamp: str) -> dict:
@@ -180,7 +298,7 @@ def scan_on_kali(c, rows: list[dict], stamp: str) -> dict:
     remote_dir = f"{c.dataset_dir}/rules/eval-{stamp}"
     rules = []
     for i, r in enumerate(rows):
-        if not r["compiled"]:
+        if not r["compiled"] or r["compiled"] == "False":
             continue
         r["_ns"] = f"g{i:03d}"
         path = f"{remote_dir}/{r['_ns']}.yar"
@@ -190,11 +308,32 @@ def scan_on_kali(c, rows: list[dict], stamp: str) -> dict:
         return {"files": {}, "hits": [], "bad_rules": []}
     print(f"[scan] {len(rules)} rules on Kali over all samples + clean files ...", flush=True)
     started = time.time()
-    scan = kali.tool(c, "scan", {"rules": rules, "families": "all", "clean": CLEAN_SETS,
-                                 "with_strings": True, "threads": 4, "timeout": 60},
-                     timeout=6 * 3600)
+    try:
+        scan = kali.tool(c, "scan", {"rules": rules, "families": "all", "clean": CLEAN_SETS,
+                                     "with_strings": True, "threads": 4, "timeout": 60},
+                         timeout=6 * 3600)
+    finally:
+        try:
+            kali.run(c, f"rm -rf {remote_dir}", timeout=60)
+        except kali.LabError:
+            pass
     print(f"[scan] done in {time.time() - started:.0f} s; files {scan['files']}", flush=True)
     return scan
+
+async def env1_for(row: dict, artifact_text: str) -> dict:
+    """Environment 1 again for a saved rule (current benign corpus, threat
+    intel from the providers), as the app runs it."""
+    indicators = main.extract_indicators_regex(artifact_text)
+    intel = await main.analyze_rule(row["rule_text"], artifact_text=artifact_text,
+                                    target_family=row.get("target_family") or None,
+                                    ti_config=main.TI_CONFIG, ti_mode="network", ti_budget=30,
+                                    corpus=main.BENIGN, benign_scan=True, indicators=indicators)
+    report = env1.run_env1(row["rule_text"], intel=intel, artifact_text=artifact_text,
+                           indicators=indicators,
+                           ti_providers=main.providers_status(main.TI_CONFIG))
+    return {"env1_status": report["overall"], "confidence": report["confidence"]["level"],
+            "env1_fails": "; ".join(c["id"] for c in report["checks"] if c["status"] == "fail"),
+            "benign_hits": len((intel.get("benign_scan") or {}).get("hits") or [])}
 
 # ── summary ──────────────────────────────────────────────────────────────────
 def _f(v, pct=True):
@@ -202,9 +341,15 @@ def _f(v, pct=True):
         return "-"
     return f"{100 * float(v):.0f}%" if pct else f"{float(v):.1f}"
 
+def _rate(v):
+    return "-" if v in (None, "") else f"{100 * float(v):.2f}%"
+
 def _mean(vals):
     vals = [float(v) for v in vals if v not in (None, "")]
     return statistics.mean(vals) if vals else None
+
+def _ints(rows, key):
+    return sum(int(float(r.get(key) or 0)) for r in rows)
 
 def env1_gate_lines(rows: list[dict], configs: list[str], inputs: list[str]) -> list[str]:
     """Rules Environment 1 FAILs can't be approved in the app. This table
@@ -218,15 +363,71 @@ def env1_gate_lines(rows: list[dict], configs: list[str], inputs: list[str]) -> 
             rs = [r for r in rows if r["input"] == inp and r["config"] == cfg_name]
             if not rs:
                 continue
-            ok = [r for r in rs if r.get("env1_status") in ("pass", "warn")]
-            bad = [r for r in rs if r not in ok]
-            fp = lambda xs: (f"{sum(int(x['fp_clean'] or 0) for x in xs)} + "
-                             f"{sum(int(x['fp_other'] or 0) for x in xs)}")
+            ok = [r for r in rs if not is_blocked(r)]
+            bad = [r for r in rs if is_blocked(r)]
+            fp = lambda xs: f"{_ints(xs, 'fp_clean')} + {_ints(xs, 'fp_other')}"
             L.append(f"| {inp} | {cfg_name} | {len(ok)}/{len(rs)} | "
                      f"{_f(_mean(r['recall'] for r in ok))} | {fp(ok)} | {len(bad)} | {fp(bad)} |")
     return L + [""]
 
+def overall_lines(rows, refs, families_by_input, configs, inputs, min_recall) -> list[str]:
+    """Macro averages over the SAME families for every config and for the
+    reference, raw and effective."""
+    L = ["## Overall (macro average over the same families for every row)", "",
+         "Raw = every generated rule. Effective = a rule Environment 1 FAILs counts as 0 "
+         "detections and 0 FP (the app cannot approve it). A family without a rule, or without "
+         "a matching reference rule, counts as recall 0. Precision is averaged over the "
+         "families where it is defined (at least one match). FPR = false-positive rate.", "",
+         "| Input | Config | Families | Macro recall (raw) | Macro recall (effective) | "
+         f"Families with eff. recall >= {min_recall:.0%} | Macro precision (raw) | "
+         "Macro precision (effective) | FP clean (raw / eff.) | FP other families (raw / eff.) | "
+         "Mean FPR clean (raw) | Mean FPR other (raw) | Rules blocked by Env1 | "
+         "Families counted as 0 |", "|" + "---|" * 14]
+    for inp in inputs:
+        fams = families_by_input[inp]
+        for cfg_name in configs:
+            rs = [r for r in rows if r["input"] == inp and r["config"] == cfg_name]
+            if not rs:
+                continue
+            rec, _ = macro(rs, fams, "recall")
+            erec, _ = macro(rs, fams, "eff_recall")
+            pre, npre = macro(rs, fams, "precision", missing=None)
+            epre, nepre = macro(rs, fams, "eff_precision", missing=None)
+            eff_by_fam = family_means(rs, fams, "eff_recall")
+            good = sum(1 for v in eff_by_fam.values() if (v or 0) >= min_recall)
+            zero = [f for f in fams if not any(r["family"] == f for r in rs)]
+            L.append(
+                f"| {inp} | {cfg_name} | {len(fams)} | {_f(rec)} | {_f(erec)} | {good}/{len(fams)} | "
+                f"{_f(pre)} (n={npre}) | {_f(epre)} (n={nepre}) | "
+                f"{_ints(rs, 'fp_clean')} / {_ints(rs, 'eff_fp_clean')} | "
+                f"{_ints(rs, 'fp_other')} / {_ints(rs, 'eff_fp_other')} | "
+                f"{_rate(_mean(r.get('fpr_clean') for r in rs))} | "
+                f"{_rate(_mean(r.get('fpr_other') for r in rs))} | "
+                f"{sum(1 for r in rs if is_blocked(r))}/{len(rs)} | "
+                f"{', '.join(zero) or '-'} |")
+        for kind, label in (("union", "reference (all family rules)"),
+                            ("best_metrics", "reference (best single rule)")):
+            ref_rows = [{"family": f, **refs[f][kind]} for f in fams if f in refs]
+            missing = [f for f in fams if f not in refs or not refs[f]["rules"]]
+            rec, _ = macro(ref_rows, fams, "recall")
+            pre, npre = macro(ref_rows, fams, "precision", missing=None)
+            good = sum(1 for v in family_means(ref_rows, fams, "recall").values()
+                       if (v or 0) >= min_recall)
+            L.append(
+                f"| {inp} | {label} | {len(fams)} | {_f(rec)} | {_f(rec)} | {good}/{len(fams)} | "
+                f"{_f(pre)} (n={npre}) | {_f(pre)} (n={npre}) | "
+                f"{_ints(ref_rows, 'fp_clean')} / {_ints(ref_rows, 'fp_clean')} | "
+                f"{_ints(ref_rows, 'fp_other')} / {_ints(ref_rows, 'fp_other')} | "
+                f"{_rate(_mean(r.get('fpr_clean') for r in ref_rows))} | "
+                f"{_rate(_mean(r.get('fpr_other') for r in ref_rows))} | - | "
+                f"{', '.join(missing) + ' (no matching reference rule)' if missing else '-'} |")
+    return L + [""]
+
 def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_recall) -> str:
+    families_by_input = {inp: [f for f in dataset_info["families"]
+                               if any(r["input"] == inp and r["family"] == f for r in rows)]
+                         if inp != "train" else list(dataset_info["families"])
+                         for inp in inputs}
     L = [f"# Labelled-dataset evaluation ({time.strftime('%Y-%m-%d %H:%M')})", "",
          f"Command: `{args_text}`  ", f"Models: Gemini `{main.GEMINI_MODEL}` (fallback "
          f"`{main.GEMINI_FALLBACK_MODEL}`), Ollama `{main.OLLAMA_MODEL}`; temperature "
@@ -237,27 +438,32 @@ def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_r
         L.append(f"| {fam} | {d['samples']} | {d['confirmed']} | {d['train']} | "
                  f"{d['test']} ({d['test_confirmed']}) |")
     L += ["", f"Clean files: {dataset_info['clean']}", ""]
+    L += overall_lines(rows, refs, families_by_input, configs, inputs, min_recall)
     for inp in inputs:
         sub = [r for r in rows if r["input"] == inp]
         if not sub:
             continue
-        L += [f"## Per family: input `{inp}` (recall / precision / FP clean+other)", "",
+        L += [f"## Per family: input `{inp}`", "",
+              "Each cell: recall raw (effective) / precision / FP clean+other / FPR clean. "
+              "**blocked** = Environment 1 FAIL.", "",
               "| Family | " + " | ".join(c for c in configs) +
               " | Reference (all family rules) | Reference (best single rule) |",
               "|---|" + "---|" * (len(configs) + 2)]
-        for fam in dataset_info["families"]:
-            if not any(r["family"] == fam for r in sub):
-                continue
+        for fam in families_by_input[inp]:
             cells = []
             for cfg_name in configs:
                 rs = [r for r in sub if r["family"] == fam and r["config"] == cfg_name]
                 if not rs:
-                    cells.append("-")
+                    cells.append("no rule (0%)")
                     continue
-                cells.append(f"{_f(_mean(r['recall'] for r in rs))} / "
+                blocked = sum(1 for r in rs if is_blocked(r))
+                cells.append(f"{_f(_mean(r['recall'] for r in rs))} "
+                             f"({_f(_mean(r['eff_recall'] for r in rs))}) / "
                              f"{_f(_mean(r['precision'] for r in rs))} / "
-                             f"{sum(int(r['fp_clean'] or 0) for r in rs)}+"
-                             f"{sum(int(r['fp_other'] or 0) for r in rs)}")
+                             f"{_ints(rs, 'fp_clean')}+{_ints(rs, 'fp_other')} / "
+                             f"{_rate(_mean(r.get('fpr_clean') for r in rs))}"
+                             + (f" **blocked**" if blocked == len(rs) else
+                                f" ({blocked}/{len(rs)} blocked)" if blocked else ""))
             ref = refs.get(fam)
             if ref and ref["rules"]:
                 u, b = ref["union"], ref["best_metrics"]
@@ -266,49 +472,10 @@ def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_r
                 cells.append(f"{_f(b['recall'])} / {_f(b['precision'])} / "
                              f"{b['fp_clean']}+{b['fp_other']}")
             else:
-                cells += ["no reference rule", "-"]
+                cells += ["0% (no reference rule matched)", "0%"]
             L.append(f"| {fam} | " + " | ".join(cells) + " |")
         L.append("")
-    L += ["## Overall (macro average over families)", "",
-          "| Input | Config | Rules | Compiled | Macro recall | Macro precision | "
-          f"Families with recall >= {min_recall:.0%} | FP clean (total) | FP other families "
-          "(total) | Env1 pass/warn/fail | Confidence high/med/low |",
-          "|---|---|---|---|---|---|---|---|---|---|---|"]
-    for inp in inputs:
-        for cfg_name in configs:
-            rs = [r for r in rows if r["input"] == inp and r["config"] == cfg_name]
-            if not rs:
-                continue
-            fams = defaultdict(list)
-            for r in rs:
-                fams[r["family"]].append(r)
-            rec = _mean(_mean(r["recall"] for r in v) for v in fams.values())
-            pre = _mean(_mean(r["precision"] for r in v) for v in fams.values())
-            good = sum(1 for v in fams.values()
-                       if (_mean(r["recall"] for r in v) or 0) >= min_recall)
-            env = [r.get("env1_status") for r in rs]
-            conf = [r.get("confidence") for r in rs]
-            L.append(f"| {inp} | {cfg_name} | {len(rs)} | {sum(bool(r['compiled']) for r in rs)}"
-                     f" | {_f(rec)} | {_f(pre)} | {good}/{len(fams)} | "
-                     f"{sum(int(r['fp_clean'] or 0) for r in rs)} | "
-                     f"{sum(int(r['fp_other'] or 0) for r in rs)} | "
-                     f"{env.count('pass')}/{env.count('warn')}/{env.count('fail')} | "
-                     f"{conf.count('high')}/{conf.count('medium')}/{conf.count('low')} |")
-    ref_rows = [v for v in refs.values() if v["rules"]]
-    if ref_rows:
-        L.append(f"| - | reference (all family rules) | {sum(v['rules'] for v in ref_rows)} | - | "
-                 f"{_f(_mean(v['union']['recall'] for v in ref_rows))} | "
-                 f"{_f(_mean(v['union']['precision'] for v in ref_rows))} | "
-                 f"{sum(1 for v in ref_rows if (v['union']['recall'] or 0) >= min_recall)}/"
-                 f"{len(ref_rows)} | {sum(v['union']['fp_clean'] for v in ref_rows)} | "
-                 f"{sum(v['union']['fp_other'] for v in ref_rows)} | - | - |")
-        L.append(f"| - | reference (best single rule) | {len(ref_rows)} | - | "
-                 f"{_f(_mean(v['best_metrics']['recall'] for v in ref_rows))} | "
-                 f"{_f(_mean(v['best_metrics']['precision'] for v in ref_rows))} | "
-                 f"{sum(1 for v in ref_rows if (v['best_metrics']['recall'] or 0) >= min_recall)}"
-                 f"/{len(ref_rows)} | {sum(v['best_metrics']['fp_clean'] for v in ref_rows)} | "
-                 f"{sum(v['best_metrics']['fp_other'] for v in ref_rows)} | - | - |")
-    L += [""] + env1_gate_lines(rows, configs, inputs)
+    L += env1_gate_lines(rows, configs, inputs)
     L += ["## Label-unconfirmed samples: included vs excluded", "",
           "| Input | Config | Macro recall (all test samples) | Macro recall (label-confirmed "
           "only) | FP other families (all / confirmed only) |", "|---|---|---|---|---|"]
@@ -318,8 +485,8 @@ def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_r
             if rs:
                 L.append(f"| {inp} | {cfg_name} | {_f(_mean(r['recall'] for r in rs))} | "
                          f"{_f(_mean(r['recall_confirmed'] for r in rs))} | "
-                         f"{sum(int(r['fp_other'] or 0) for r in rs)} / "
-                         f"{sum(int(r['fp_other_confirmed'] or 0) for r in rs)} |")
+                         f"{_ints(rs, 'fp_other')} / {_ints(rs, 'fp_other_confirmed')} |")
+    ref_rows = [v for v in refs.values() if v["rules"]]
     if ref_rows:
         L.append(f"| - | reference (all family rules) | "
                  f"{_f(_mean(v['union']['recall'] for v in ref_rows))} | "
@@ -327,7 +494,7 @@ def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_r
                  f"construction: the label check uses these rules) | "
                  f"{sum(v['union']['fp_other'] for v in ref_rows)} / "
                  f"{sum(v['union_confirmed']['fp_other'] for v in ref_rows)} |")
-    comp = [r for r in rows if r.get("companion_rule")]
+    comp = [r for r in rows if str(r.get("companion_rule")) == "True"]
     L += ["", "## Main rule vs companion (ransom-note) rule", "",
           f"{len(comp)} of {len(rows)} generated files had a companion ransom-note rule. "
           "Companion rules target the note file, not the binary, so they are expected to "
@@ -338,26 +505,28 @@ def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_r
         for r in comp:
             L.append(f"| {r['family']} | {r['input']} | {r['config']} | {r['tp']}/{r['n_test']} | "
                      f"{r['companion_tp']}/{r['n_test']} | {r['companion_fp']} |")
-    L += ["", "## Which string kinds carry detection (main rules)", "",
-          "| Kind | Strings in rules | Matched >= 1 test sample | Share of true detections "
-          "where this kind matched | FP matches |", "|---|---|---|---|---|"]
-    for k in kinds:
-        L.append(f"| {k['kind']} | {k['strings']} | {_f(k['hit_rate'])} | "
-                 f"{_f(k['detection_share'])} | {k['fp_matches']} |")
+    if kinds:
+        L += ["", "## Which string kinds carry detection (main rules)", "",
+              "| Kind | Strings in rules | Matched >= 1 test sample | Share of true detections "
+              "where this kind matched | FP matches |", "|---|---|---|---|---|"]
+        for k in kinds:
+            L.append(f"| {k['kind']} | {k['strings']} | {_f(k['hit_rate'])} | "
+                     f"{_f(k['detection_share'])} | {k['fp_matches']} |")
     stab = run_eval.stability_table(
-        [dict(r, artifact=f"{r['family']} [{r['input']}]") for r in rows],
+        [dict(r, artifact=f"{r['family']} [{r['input']}]", run=int(r["run"])) for r in rows],
         [run_eval.parse_config(c) for c in configs])
     if stab:
         L += ["", "## Stability"] + stab
-        L += ["", "| Config | Family [input] | Recall per run |", "|---|---|---|"]
+        L += ["", "| Config | Family [input] | Recall per run (effective) |", "|---|---|---|"]
         for cfg_name in configs:
             per = defaultdict(list)
             for r in rows:
                 if r["config"] == cfg_name:
                     per[f"{r['family']} [{r['input']}]"].append(r)
             for name, rs in per.items():
+                rs = sorted(rs, key=lambda x: int(x["run"]))
                 L.append(f"| {cfg_name} | {name} | "
-                         + ", ".join(_f(r["recall"]) for r in sorted(rs, key=lambda x: x["run"]))
+                         + ", ".join(f"{_f(r['recall'])} ({_f(r['eff_recall'])})" for r in rs)
                          + " |")
     L += ["", "## Notes", "",
           "- The train/test split is per family and seeded; strings come only from the "
@@ -373,97 +542,104 @@ def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_r
           "that.", ""]
     return "\n".join(L)
 
-# ── main ─────────────────────────────────────────────────────────────────────
-def build_jobs(families, configs, inputs, repeat) -> list[dict]:
+# ── jobs, finishing, main ────────────────────────────────────────────────────
+def build_jobs(families, configs, inputs, repeat, train_mode: str = "k") -> list[dict]:
+    """train_mode "k": one strings artifact per family (<family>_train.txt);
+    "clusters": one per variant cluster (<family>_train_c<n>.txt from
+    build_dataset.py --artifacts --train-mode clusters), scored together."""
     jobs = []
     for fam in families:
-        sources = {}
+        sources = []
         if "train" in inputs:
-            p = os.path.join(dl.ARTIFACTS, f"{dl.safe_name(fam)}_train.txt")
-            if os.path.exists(p):
-                sources["train"] = p
+            if train_mode == "clusters":
+                found = dl.cluster_artifacts(fam)
+                sources += [("train", p, n) for n, p in found]
+                if not found:
+                    print(f"[jobs] {fam}: no cluster artifacts; run build_dataset.py "
+                          f"--artifacts --train-mode clusters")
             else:
-                print(f"[jobs] {fam}: no strings artifact ({p}); run build_dataset.py --artifacts")
+                p = os.path.join(dl.ARTIFACTS, f"{dl.safe_name(fam)}_train.txt")
+                if os.path.exists(p):
+                    sources.append(("train", p, 0))
+                else:
+                    print(f"[jobs] {fam}: no strings artifact ({p}); run build_dataset.py "
+                          f"--artifacts")
         if "report" in inputs:
             p = dl.report_artifact(fam)
             if p:
-                sources["report"] = p
-        for inp, path in sources.items():
+                sources.append(("report", p, 0))
+        for inp, path, cluster in sources:
             with open(path, "rb") as f:
                 data = f.read()
             for c in configs:
                 for run in range(1, repeat + 1):
                     jobs.append({"family": fam, "input": inp, "config": c, "run": run,
                                  "repeat": repeat, "artifact": os.path.basename(path),
-                                 "data": data})
+                                 "data": data, "cluster": cluster})
     return jobs
 
-def main_cli(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--families", default=",".join(dl.families_from_env()))
-    ap.add_argument("--configs", default=",".join(DEFAULT_CONFIGS))
-    ap.add_argument("--inputs", default="train,report")
-    ap.add_argument("--repeat", type=int, default=1)
-    ap.add_argument("--temperature", type=float, default=0.0)
-    ap.add_argument("--min-recall", type=float, default=sample_scan.DATASET_MIN_RECALL)
-    ap.add_argument("--out", default=None)
-    args = ap.parse_args(argv)
-    if args.repeat < 1:
-        sys.exit("--repeat must be at least 1")
-    main.LLM_TEMPERATURE = args.temperature
-    families = [f.strip() for f in args.families.split(",") if f.strip()]
-    configs = [run_eval.parse_config(c.strip()) for c in args.configs.split(",") if c.strip()]
-    inputs = [i.strip() for i in args.inputs.split(",") if i.strip()]
-    sp = dl.load_json("split.json")
-    manifest = dl.load_json("manifest.json")
-    if not sp or not manifest:
-        sys.exit("run build_dataset.py --label-check --split --artifacts first")
-    labels = (dl.load_json("labels.json") or {}).get("samples", {})
-    confirmed = {s for s, v in labels.items() if v.get("confirmed")}
-    ref = dl.load_json("reference_scan.json") or {}
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    out_dir = args.out or os.path.join(dl.OUT, stamp)
-    os.makedirs(os.path.join(out_dir, "rules"), exist_ok=True)
+def load_saved(out_dir: str) -> list[dict]:
+    """Rows of an earlier run, with their rule text (for --from)."""
+    with open(os.path.join(out_dir, "results.csv"), encoding="utf-8") as f:
+        saved = list(csv.DictReader(f))
+    rows = []
+    for r in saved:                 # a merged cluster row -> one row per cluster rule again
+        files = r["rule_file"].split("; ")
+        arts = (r.get("artifact") or "").split("; ")
+        for n, rf in enumerate(files, 1):
+            rows.append(dict(r, rule_file=rf, cluster=n if len(files) > 1 else 0,
+                             artifact=arts[n - 1] if len(arts) == len(files) else r.get("artifact")))
+    for r in rows:
+        with open(os.path.join(out_dir, "rules", r["rule_file"]), encoding="utf-8") as f:
+            r["rule_text"] = f.read()
+        r["compiled"] = r["compiled"] == "True"
+        r["run"] = int(r["run"])
+        if not r.get("artifact"):
+            r["artifact"] = f"{dl.safe_name(r['family'])}_{r['input']}.txt"
+    return rows
 
-    c = kali.LabConfig.from_env()
-    kali.check_target(c.host, c.subnet)
-    rows = asyncio.run(generate(build_jobs(families, configs, inputs, args.repeat), out_dir))
-    scan = scan_on_kali(c, rows, stamp)
+def finish(rows, scan, *, sp, manifest, confirmed, ref, families, out_dir, args_text,
+           min_recall, configs) -> str:
+    """Metrics for every row from one scan, then results.csv,
+    per_string_hits.csv, scan.json and summary.md."""
     bad = {b["ns"]: b["error"] for b in scan.get("bad_rules") or []}
     n_clean = sum(n for s, n in scan["files"].items() if s.startswith("clean:"))
     all_by_family = defaultdict(list)
     for r in manifest:
         all_by_family[r["family"]].append(r["sha256"])
     tests = {f: v["test"] for f, v in sp["families"].items()}
-
     string_rows = []
     for r in rows:
         fam = r["family"]
         others = [s for f, v in all_by_family.items() if f != fam for s in v]
         if not r.get("_ns") or r["_ns"] in bad:
-            r.update(n_test=len(tests.get(fam, [])), tp=0, fn=len(tests.get(fam, [])), recall=0.0,
-                     precision=None, fp_other=0, fp_clean=0,
+            r.update(n_test=len(tests.get(fam, [])), tp=0, fn=len(tests.get(fam, [])),
+                     recall=0.0, precision=None, fp_other=0, fp_clean=0, n_other=len(others),
+                     n_clean=n_clean, fpr_clean=0.0, fpr_other=0.0, compiled=False,
                      scan_error=bad.get(r.get("_ns"), "did not compile"))
             r.pop("_ns", None)
-            continue
-        r.update(evaluate_rule(scan["hits"], r["_ns"], r["rule_text"], test=tests.get(fam, []),
-                               others=others, confirmed=confirmed, n_clean=n_clean))
-        for s in rule_strings(r["rule_text"]):
-            key = f"{s['rule']}:{s['id']}"
-            string_rows.append({"family": fam, "input": r["input"], "config": r["config"],
-                                "run": r["run"], "rule": s["rule"], "role": s["role"],
-                                "string_id": s["id"], "tier": s["tier"], "kind": s["kind"],
-                                "value": s["value"][:120],
-                                "tp_samples": r["_strings_tp"].get(key, 0),
-                                "fp_matches": r["_strings_fp"].get(key, 0), "_ns": r["_ns"]})
+        else:
+            r.update(evaluate_rule(scan["hits"], r["_ns"], r["rule_text"],
+                                   test=tests.get(fam, []), others=others, confirmed=confirmed,
+                                   n_clean=n_clean))
+            for s in rule_strings(r["rule_text"]):
+                key = f"{s['rule']}:{s['id']}"
+                string_rows.append({"family": fam, "input": r["input"], "config": r["config"],
+                                    "run": r["run"], "rule": s["rule"], "role": s["role"],
+                                    "string_id": s["id"], "tier": s["tier"], "kind": s["kind"],
+                                    "value": s["value"][:120],
+                                    "tp_samples": r["_strings_tp"].get(key, 0),
+                                    "fp_matches": r["_strings_fp"].get(key, 0), "_ns": r["_ns"]})
+        r.update(effective(r))
     refs = {}
     for fam in families:
         if fam in sp["families"] and ref:
             others = [s for f, v in all_by_family.items() if f != fam for s in v]
             refs[fam] = reference_baseline(ref, fam, sp["families"][fam], others, confirmed)
     kinds = kind_contribution(scan["hits"], rows, string_rows, tests)
-
+    rows = merge_clusters(rows, scan["hits"], tests,
+                          lambda fam: [s for f, v in all_by_family.items() if f != fam for s in v],
+                          n_clean)
     info = {"families": {}, "clean": {k: v for k, v in scan["files"].items()
                                       if k.startswith("clean:")}}
     for fam in families:
@@ -482,16 +658,82 @@ def main_cli(argv=None):
         w = csv.DictWriter(f, fieldnames=STRING_COLUMNS, extrasaction="ignore")
         w.writeheader()
         w.writerows(string_rows)
-    summary = summarise(rows, refs, kinds, info, [cf["name"] for cf in configs],
-                        [i for i in inputs if any(r["input"] == i for r in rows)],
-                        "python eval/dataset/run_dataset_eval.py " + " ".join(argv or sys.argv[1:]),
-                        args.min_recall)
+    with open(os.path.join(out_dir, "scan.json"), "w", encoding="utf-8") as f:
+        json.dump({"files": scan["files"], "hits": scan["hits"],
+                   "ns": {r["rule_file"]: r.get("_ns") for r in rows}}, f)
+    inputs = list(dict.fromkeys(r["input"] for r in rows))
+    summary = summarise(rows, refs, kinds, info, configs, inputs, args_text, min_recall)
     with open(os.path.join(out_dir, "summary.md"), "w", encoding="utf-8") as f:
         f.write(summary)
-    try:
-        kali.run(c, f"rm -rf {c.dataset_dir}/rules/eval-{stamp}", timeout=60)
-    except kali.LabError:
-        pass
+    return summary
+
+def main_cli(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--families", default=",".join(dl.families_from_env()))
+    ap.add_argument("--configs", default=",".join(DEFAULT_CONFIGS))
+    ap.add_argument("--inputs", default="train,report")
+    ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--min-recall", type=float, default=sample_scan.DATASET_MIN_RECALL)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--from", dest="from_dir", default=None,
+                    help="rebuild an earlier run's results from its saved rules (rescan only)")
+    ap.add_argument("--recheck-env1", action="store_true",
+                    help="with --from: re-run Environment 1 with the current benign corpus")
+    ap.add_argument("--train-mode", choices=("k", "clusters"),
+                    default=os.getenv("DATASET_TRAIN_MODE", "k"),
+                    help="k (default): one rule from the K training samples; clusters: one rule "
+                         "per variant cluster of the training samples, scored together")
+    args = ap.parse_args(argv)
+    if args.repeat < 1:
+        sys.exit("--repeat must be at least 1")
+    main.LLM_TEMPERATURE = args.temperature
+    families = [f.strip() for f in args.families.split(",") if f.strip()]
+    sp = dl.load_json("split.json")
+    manifest = dl.load_json("manifest.json")
+    if not sp or not manifest:
+        sys.exit("run build_dataset.py --label-check --split --artifacts first")
+    labels = (dl.load_json("labels.json") or {}).get("samples", {})
+    confirmed = {s for s, v in labels.items() if v.get("confirmed")}
+    ref = dl.load_json("reference_scan.json") or {}
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    c = kali.LabConfig.from_env()
+    kali.check_target(c.host, c.subnet)
+    args_text = "python eval/dataset/run_dataset_eval.py " + " ".join(argv or sys.argv[1:])
+
+    if args.from_dir:
+        out_dir = args.from_dir
+        rows = load_saved(out_dir)
+        configs = list(dict.fromkeys(r["config"] for r in rows))
+        if args.recheck_env1:
+            for r in rows:
+                if not r["compiled"]:
+                    continue
+                path = os.path.join(out_dir, "artifacts_used", r["artifact"])
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+                new = asyncio.run(env1_for(r, text))
+                print(f"[env1] {r['rule_file']}: {r['env1_status']} -> {new['env1_status']} "
+                      f"(clean-corpus hits {new['benign_hits']}; {new['env1_fails'] or 'no fail'})",
+                      flush=True)
+                r["env1_status_before"] = r["env1_status"]
+                r.update(env1_status=new["env1_status"], env1_fails=new["env1_fails"],
+                         confidence=new["confidence"])
+        scan = scan_on_kali(c, rows, stamp)
+    else:
+        configs = [run_eval.parse_config(x.strip()).get("name")
+                   for x in args.configs.split(",") if x.strip()]
+        out_dir = args.out or os.path.join(dl.OUT, stamp)
+        os.makedirs(os.path.join(out_dir, "rules"), exist_ok=True)
+        inputs = [i.strip() for i in args.inputs.split(",") if i.strip()]
+        jobs = build_jobs(families, [run_eval.parse_config(x) for x in configs], inputs,
+                          args.repeat, args.train_mode)
+        rows = asyncio.run(generate(jobs, out_dir))
+        scan = scan_on_kali(c, rows, stamp)
+    summary = finish(rows, scan, sp=sp, manifest=manifest, confirmed=confirmed, ref=ref,
+                     families=families, out_dir=out_dir, args_text=args_text,
+                     min_recall=args.min_recall, configs=configs)
     print(summary)
     print(f"\n[done] {out_dir}")
 
