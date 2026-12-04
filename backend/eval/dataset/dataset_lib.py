@@ -56,6 +56,17 @@ def safe_name(family: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", family)
 
 # ── train/test split ─────────────────────────────────────────────────────────
+def seeded_order(ids: list[str], family: str, seed: int = DEFAULT_SEED,
+                 confirmed: Optional[set] = None) -> list[str]:
+    """The family's samples in a seeded order: label-confirmed ones first."""
+    ids = sorted(set(ids))
+    rng = random.Random(f"{seed}:{family}")
+    conf = [i for i in ids if confirmed is not None and i in confirmed]
+    rest = [i for i in ids if i not in set(conf)]
+    rng.shuffle(conf)
+    rng.shuffle(rest)
+    return conf + rest
+
 def split_samples(manifest: list[dict], k: int = DEFAULT_TRAIN_K, seed: int = DEFAULT_SEED,
                   confirmed: Optional[set] = None) -> dict[str, dict]:
     """{family: {"train": [ids], "test": [ids]}}. Deterministic for the same
@@ -68,16 +79,52 @@ def split_samples(manifest: list[dict], k: int = DEFAULT_TRAIN_K, seed: int = DE
         by_family[r["family"]].append(r["sha256"])
     out = {}
     for fam, ids in sorted(by_family.items()):
-        ids = sorted(set(ids))
-        rng = random.Random(f"{seed}:{fam}")
-        conf = [i for i in ids if confirmed is not None and i in confirmed]
-        rest = [i for i in ids if i not in set(conf)]
-        rng.shuffle(conf)
-        rng.shuffle(rest)
-        order = conf + rest
+        order = seeded_order(ids, fam, seed, confirmed)
         n_train = min(k, max(len(order) - 1, 0))
         out[fam] = {"train": sorted(order[:n_train]), "test": sorted(order[n_train:])}
     return out
+
+def experiment_split(manifest: list[dict], family: str, k_max: int, seed: int = DEFAULT_SEED,
+                     confirmed: Optional[set] = None) -> dict:
+    """For a fair K comparison: the first k_max samples of the family's
+    seeded order are the training pool and the rest is ONE test set used by
+    every variant. Training with K < k_max uses the first K of the pool, so
+    the K=3 set is the same as split_samples(k=3)."""
+    order = seeded_order([r["sha256"] for r in manifest if r["family"] == family], family,
+                         seed, confirmed)
+    n = min(k_max, max(len(order) - 1, 0))
+    return {"pool": order[:n], "test": sorted(order[n:])}
+
+def jaccard(a: set, b: set) -> float:
+    return len(a & b) / len(a | b) if (a or b) else 0.0
+
+def cluster_samples(ids: list[str], sets: list[set], threshold: float = 0.25,
+                    max_clusters: int = 3) -> list[list[str]]:
+    """Average-linkage clustering of training samples by the Jaccard
+    similarity of their string sets. Merges the most similar pair while it is
+    at least `threshold` similar, and keeps merging while there are more than
+    max_clusters clusters. Deterministic: ties go to the lexically smallest
+    pair. Returns clusters (sorted ids), largest first."""
+    clusters = [[i] for i in sorted(ids)]
+    s = dict(zip(ids, sets))
+
+    def sim(a, b):
+        return sum(jaccard(s[x], s[y]) for x in a for y in b) / (len(a) * len(b))
+
+    while len(clusters) > 1:
+        clusters.sort()
+        best = None          # strictly greater only: ties keep the first (smallest) pair
+        for i in range(len(clusters)):
+            for j in range(i + 1, len(clusters)):
+                v = sim(clusters[i], clusters[j])
+                if best is None or v > best[2]:
+                    best = (i, j, v)
+        i, j, v = best
+        if v < threshold and len(clusters) <= max_clusters:
+            break
+        clusters[i] = sorted(clusters[i] + clusters[j])
+        del clusters[j]
+    return sorted(clusters, key=lambda c: (-len(c), c))
 
 # ── reference (YARA-Forge) rules for a family ────────────────────────────────
 def rule_matches_family(rule_name: str, family: str) -> bool:
@@ -181,6 +228,17 @@ def build_artifact(family: str, info: dict, k: int, min_samples: int = 2) -> tup
              "dropped_in_index": info.get("dropped_in_index"), "in_artifact": kept,
              "groups": per_group}
     return "\n".join(lines).rstrip() + "\n", stats
+
+def cluster_artifacts(family: str) -> list[tuple[int, str]]:
+    """[(n, path)] of artifacts/<family>_train_c<n>.txt (train-mode clusters)."""
+    if not os.path.isdir(ARTIFACTS):
+        return []
+    found = []
+    for name in os.listdir(ARTIFACTS):
+        m = re.fullmatch(re.escape(safe_name(family)) + r"_train_c(\d+)\.txt", name)
+        if m:
+            found.append((int(m.group(1)), os.path.join(ARTIFACTS, name)))
+    return sorted(found)
 
 def report_artifact(family: str) -> Optional[str]:
     """eval/dataset/reports/<family>.txt (any case / separators), if present."""

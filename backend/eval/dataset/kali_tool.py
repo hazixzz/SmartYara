@@ -524,6 +524,27 @@ def cmd_strings(p: dict) -> dict:
     info["candidates"] = [{"value": v, **shared[v]} for v in kept]
     return info
 
+def cmd_string_sets(p: dict) -> dict:
+    """Per training sample: its useful strings minus the clean index (for
+    clustering variants). Returns {"sets": [[...], ...]} in the order of
+    p["shas"]; strings only, never sample bytes."""
+    base = p["dataset_dir"]
+    pa = paths(base)
+    shas, min_len = p["shas"], int(p.get("min_len", 6))
+    cap = int(p.get("max_per_sample", 3000))
+    per = []
+    with Extracted(base, shas) as ex:
+        for sha in shas:
+            path = ex.files.get(sha)
+            found = _strings_of(path, min_len) if path else {}
+            per.append(sorted(found, key=lambda v: string_rank(v, 1))[:cap])
+    union = sorted({v for s in per for v in s})
+    folders = [os.path.join(pa["index"], s) for s in ("windows", "linux")]
+    folders = [f for f in folders if os.path.isdir(f) and os.listdir(f)]
+    kept, dropped = index_filter(union, _yara_cli_scanner(folders)) if folders else (union, 0)
+    keep = set(kept)
+    return {"sets": [[v for v in s if v in keep] for s in per], "dropped_in_index": dropped}
+
 # ── clean files ──────────────────────────────────────────────────────────────
 def cmd_clean_linux(p: dict) -> dict:
     """Copy n_eval random ELF files to clean/linux (false-positive tests) and
@@ -618,7 +639,8 @@ def cmd_cleanup(p: dict) -> dict:
     return {"removed": removed}
 
 COMMANDS = {"selfcheck": cmd_selfcheck, "download": cmd_download, "manifest": cmd_manifest,
-            "scan": cmd_scan, "strings": cmd_strings, "clean_linux": cmd_clean_linux,
+            "scan": cmd_scan, "strings": cmd_strings, "string_sets": cmd_string_sets,
+            "clean_linux": cmd_clean_linux,
             "clean_manifest": cmd_clean_manifest, "cleanup": cmd_cleanup}
 
 def main():

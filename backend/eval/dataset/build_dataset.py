@@ -215,7 +215,46 @@ def clean_linux(n: int, n_index: int, seed: int):
 def clean_manifest():
     r = kali.tool(cfg(), "clean_manifest", timeout=3600)
     print(f"[clean] manifest on Kali: {r['counts']}; duplicate files: {r['duplicate_files']}")
+    fetch_clean_hashes()
     return r
+
+CLEAN_HASHES = "clean_manifest.csv"
+
+def fetch_clean_hashes() -> str:
+    """Copy Kali's clean/manifest.csv (clean files only: set, name, sha256,
+    size) to cache/, so the laptop's benign corpus can be kept disjoint from
+    the evaluation clean set."""
+    c = cfg()
+    proc = kali.run(c, f"cat {c.dataset_dir}/clean/manifest.csv", timeout=120)
+    os.makedirs(dl.CACHE, exist_ok=True)
+    path = dl.cache_path(CLEAN_HASHES)
+    with open(path, "wb") as f:
+        f.write(proc.stdout)
+    return path
+
+def push_index():
+    """Replace Kali's index/windows with the current benign corpus (used only
+    to filter strings), refusing if it shares a file with the evaluation set."""
+    c = cfg()
+    path = fetch_clean_hashes()
+    import csv as _csv
+    with open(path, encoding="utf-8") as f:
+        eval_hashes = {r["sha256"] for r in _csv.DictReader(f) if r["set"].startswith("clean:")}
+    payload, overlap = [], []
+    for p in benign_corpus_files():
+        with open(p, "rb") as f:
+            data = f.read()
+        h = hashlib.sha256(data).hexdigest()
+        if h in eval_hashes:
+            overlap.append(os.path.basename(p))
+        payload.append((f"{h[:12]}_{os.path.basename(p)}", data))
+    if overlap:
+        sys.exit(f"benign corpus shares {len(overlap)} file(s) with the evaluation clean set: "
+                 f"{overlap[:5]}; rebuild it with --exclude-hashes")
+    _stream_tar(c, f"{c.dataset_dir}/index/windows", payload)
+    print(f"[index] Kali index/windows <- {len(payload)} benign-corpus files (0 shared with "
+          f"the {len(eval_hashes)} evaluation clean files)")
+    kali.tool(c, "clean_manifest", timeout=3600)
 
 # ── split and strings artifacts ──────────────────────────────────────────────
 def split(k: int, seed: int):
@@ -230,7 +269,28 @@ def split(k: int, seed: int):
               f"({conf_test} label-confirmed)")
     return parts
 
-def artifacts(families, min_samples: int):
+def cluster_artifacts(c, fam: str, train: list[str], min_samples: int, threshold: float,
+                      max_clusters: int) -> list[list[str]]:
+    """train-mode clusters: group the training samples by the Jaccard
+    similarity of their filtered string sets and write one artifact per
+    cluster (<family>_train_c<n>.txt); returns the clusters."""
+    sets = kali.tool(c, "string_sets", {"shas": train}, timeout=3600)["sets"]
+    groups = dl.cluster_samples(train, [set(s) for s in sets], threshold, max_clusters)
+    for old_n, old in dl.cluster_artifacts(fam):
+        os.remove(old)
+    for n, g in enumerate(groups, 1):
+        ms = min(min_samples, len(g))
+        info = kali.tool(c, "strings", {"shas": g, "min_samples": ms}, timeout=3600)
+        text, stats = dl.build_artifact(fam, info, k=len(g), min_samples=ms)
+        path = os.path.join(dl.ARTIFACTS, f"{dl.safe_name(fam)}_train_c{n}.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"[artifact] {fam:16} cluster {n}/{len(groups)} ({len(g)} samples): "
+              f"{stats['in_artifact']} strings -> {os.path.relpath(path, BACKEND)}")
+    return groups
+
+def artifacts(families, min_samples: int, train_mode: str = "k", threshold: float = 0.25,
+              max_clusters: int = 3):
     sp = dl.load_json("split.json")
     if not sp:
         sys.exit("run --split first")
@@ -240,6 +300,9 @@ def artifacts(families, min_samples: int):
         part = sp["families"].get(fam)
         if not part or not part["train"]:
             print(f"[artifact] {fam}: no training samples, skipped")
+            continue
+        if train_mode == "clusters":
+            cluster_artifacts(c, fam, part["train"], min_samples, threshold, max_clusters)
             continue
         info = kali.tool(c, "strings", {"shas": part["train"], "min_samples": min_samples},
                          timeout=3600)
@@ -269,11 +332,21 @@ def main(argv=None):
     ap.add_argument("--clean-linux", action="store_true")
     ap.add_argument("--n-linux", type=int, default=500)
     ap.add_argument("--n-linux-index", type=int, default=200)
+    ap.add_argument("--clean-hashes", action="store_true",
+                    help="copy the evaluation clean set's hashes from Kali to cache/")
+    ap.add_argument("--push-index", action="store_true",
+                    help="replace Kali's index/windows with the current benign corpus")
     ap.add_argument("--split", action="store_true")
     ap.add_argument("--k", type=int, default=dl.DEFAULT_TRAIN_K)
     ap.add_argument("--seed", type=int, default=dl.DEFAULT_SEED)
     ap.add_argument("--artifacts", action="store_true")
     ap.add_argument("--min-samples", type=int, default=2)
+    ap.add_argument("--train-mode", choices=("k", "clusters"),
+                    default=os.getenv("DATASET_TRAIN_MODE", "k"),
+                    help="k (default): one artifact from all K training samples; clusters: "
+                         "one artifact per variant cluster (Jaccard on string sets)")
+    ap.add_argument("--cluster-threshold", type=float, default=0.25)
+    ap.add_argument("--max-clusters", type=int, default=3)
     args = ap.parse_args(argv)
     families = [f.strip() for f in args.families.split(",") if f.strip()]
     if args.status:
@@ -286,12 +359,17 @@ def main(argv=None):
         clean_linux(args.n_linux, args.n_linux_index, args.seed)
     if args.clean_windows or args.clean_linux:
         clean_manifest()
+    if args.clean_hashes:
+        print(f"[clean] hashes -> {fetch_clean_hashes()}")
+    if args.push_index:
+        push_index()
     if args.label_check:
         label_check()
     if args.split:
         split(args.k, args.seed)
     if args.artifacts:
-        artifacts(families, args.min_samples)
+        artifacts(families, args.min_samples, args.train_mode, args.cluster_threshold,
+                  args.max_clusters)
 
 if __name__ == "__main__":
     main()
