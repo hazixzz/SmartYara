@@ -123,7 +123,9 @@ class _UploadScreenState extends State<UploadScreen> {
                       ),
                       const SizedBox(height: 8),
                       const Text(
-                        'Supported: .txt .log .json .csv .xml .md (text only, max 5 MB)',
+                        'Text reports only: .txt .log .json .csv .xml .md (max 5 MB).\n'
+                        'Don\'t upload malware samples, executables or archives.',
+                        textAlign: TextAlign.center,
                         style: TextStyle(color: Colors.white38, fontSize: 12),
                       ),
                     ],

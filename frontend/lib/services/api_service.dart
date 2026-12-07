@@ -215,9 +215,24 @@ class ApiService {
     throw _error(response, 'Failed to re-validate the rule');
   }
 
+  // Whether this user can run lab tests right now. Any problem counts as "no":
+  // the lab is optional, so the UI just hides its button.
+  static Future<bool> canUseLab() async {
+    try {
+      final response = await http.get(
+        Uri.parse('$baseUrl/lab/status'),
+        headers: await _authHeaders(),
+      );
+      return response.statusCode == 200 &&
+          jsonDecode(response.body)['can_use'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   // Scans the rule in the Kali lab against the labelled dataset (the family's
   // samples, other families and clean files), then re-runs Environment 1.
-  // 503 when the lab VM is unreachable (the message says what to check).
+  // 403 when the lab is off or not for this user, 503 when it is unreachable.
   static Future<Map<String, dynamic>> validateRuleOnDataset(int ruleId,
       {String? family}) async {
     final query = {'environment': 'dataset', if (family != null && family.isNotEmpty) 'family': family};

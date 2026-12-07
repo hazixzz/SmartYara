@@ -50,6 +50,7 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   Map<String, dynamic>? _intel;   // strength analysis (GET /rules/{id}/intel)
   bool _refreshingIntel = false;
   bool _datasetTesting = false;
+  bool _labCanUse = false;   // only hides the button; the server enforces it
 
   bool get _dirty => _editor.text != _savedText;
   bool get _isValid => _rule?['is_valid'] == 1 || _rule?['is_valid'] == true;
@@ -69,6 +70,15 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
     super.initState();
     _editor.addListener(() => setState(() {}));
     _fetchRule();
+    _checkLab();
+  }
+
+  Future<void> _checkLab() async {
+    final ok = await ApiService.canUseLab();
+    if (!mounted) return;
+    setState(() => _labCanUse = ok);
+    // the check may have found the lab unavailable, which the checklist shows
+    if (!ok) _loadValidation();
   }
 
   @override
@@ -378,7 +388,7 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
                   revalidating: _revalidating,
                   onRevalidate: _revalidate,
                   datasetTesting: _datasetTesting,
-                  onDatasetTest: (_isValid && !_dirty) ? _testOnDataset : null,
+                  onDatasetTest: (_labCanUse && _isValid && !_dirty) ? _testOnDataset : null,
                 ),
                 const SizedBox(height: 20),
                 if (_intel != null) ...[
