@@ -174,6 +174,9 @@ If `flutter` is not recognized, make sure the Flutter SDK is installed and the `
 | Uploaded files encrypted at rest (Fernet) | Exfiltrating artifacts from disk |
 | CORS limited to the app's own origins | Other websites calling the API from a user's browser |
 | Upload type/size/binary checks, random stored names (Phase 1) | Uploading a malicious file |
+| Content check: executables, archives, Office/OLE files and PDFs are refused by their bytes, whatever the file is called; the detected type is audited | Uploading a malware sample renamed to `.txt` |
+| Log filter (`log_safety.py`) hides keys, tokens, passwords, Authorization headers, SSH key paths and the lab host; error responses carry no stack trace | Secrets leaking through logs or errors |
+| Lab switch, off by default | Reaching the malware lab from an ordinary account |
 
 **Roles.** Registration always creates an `analyst`; the role can't be chosen
 by the client. Admins manage users in **Admin → Manage Users**: create users,
@@ -614,8 +617,8 @@ full procedure, the safety rules and how results are counted are in
       matches;
     - fail: any clean-file match.
   - The result also feeds the confidence.
-  - If Kali is unreachable, the endpoint returns 503 with the reason, and
-    nothing else is affected.
+  - If Kali is unreachable, the endpoint returns 503 with a short friendly
+    message, and nothing else is affected.
   - **FP risk says how it was measured.** It is `low (estimated)` (string
     tiers + benign corpus) until a dataset or lab test of the same rule
     text. Then it is recalculated from the measured false-positive rates,
@@ -637,6 +640,45 @@ full procedure, the safety rules and how results are counted are in
     is the default for the dataset evaluation**. Normal uploads are not
     affected.
   - Details are in the dataset README.
+
+---
+
+## Lab switch
+
+The lab (Kali dataset now, Wazuh in Phase 3B) is optional. SmartYARA works
+without it: upload, generate, Environment 1, review, approve and export.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `LAB_ENABLED` | `false` | `false`: no SSH or lab connection is ever attempted, not even by the dataset scripts. Set `true` on the machine that has the lab |
+| `LAB_ACCESS` | `admin` | Who may use an enabled lab: `admin` or `all` |
+
+- `GET /lab/status` returns `{enabled, available, can_use, reason}`. It checks
+  the lab only when it is enabled and the user may use it (short timeout,
+  cached for 60 s), and never returns the host, user, key path or subnet.
+- **Test on dataset** is hidden unless `can_use` is true. The server enforces
+  the same rule: 403 when the lab is off or not for this user, 503 when it
+  can't be reached. All are audited.
+- Without the lab, the checklist row **Tested on labelled dataset** is a
+  warning: "Not available on this server — Environment 1 only, confidence
+  capped at medium". Approval with a justification works as usual, and results
+  stored earlier still show.
+- New lab endpoints should call `require_lab()` (`main.py`) first.
+
+---
+
+## Future work: public deployment
+
+SmartYARA is built to run locally. Before putting it on the internet, add:
+
+- **Daily per-user quotas** for uploads and rule generation: the per-minute
+  limits don't cap a day's model and threat-intel use.
+- **Trusted-proxy client IPs:** behind a reverse proxy every request seems to
+  come from the proxy, so rate limits and audit entries need the real client
+  address from a trusted proxy only.
+- **A registration switch:** anyone who can reach the app can register now.
+- **Production start-up checks:** refuse to start with development settings
+  (e.g. localhost origins, no HTTPS, interactive API docs left open).
 
 ---
 
@@ -662,7 +704,8 @@ All endpoints except register/login need `Authorization: Bearer <token>`.
 | POST | `/rules/{rule_id}/intel/refresh` | Ask the TI providers again, bypassing the cache (rate limited, audited) |
 | GET | `/rules/{rule_id}/validation` | Latest Environment 1 report and automated checklist (`stale` if the rule changed since) |
 | POST | `/rules/{rule_id}/validate` | Re-run the analysis and Environment 1 (rate limited, audited) |
-| POST | `/rules/{rule_id}/validate?environment=dataset[&family=...]` | Test the rule on the labelled dataset in the Kali lab, then re-run Environment 1 (owner or admin; rate limited, audited; 503 if Kali is unreachable) |
+| POST | `/rules/{rule_id}/validate?environment=dataset[&family=...]` | Test the rule on the labelled dataset in the Kali lab, then re-run Environment 1 (owner or admin, subject to the lab switch; rate limited, audited; 403 if the lab is off or not for this user, 503 if unreachable) |
+| GET | `/lab/status` | Whether this user can run lab tests: `{enabled, available, can_use, reason}` |
 | POST | `/rules/{rule_id}/approve` | Approve: `{"reviewed": true, "justifications": {row_id: text}}`; blocked by FAIL rows or a stale validation |
 | GET | `/rules/{rule_id}/export` | Download an approved rule as `.yar` |
 | GET | `/dashboard/stats` | Counts of artifacts, rules, approved/draft rules, indicators |
@@ -714,6 +757,7 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `RULE_MIN_STRONG_MEDIUM` | `4` | Top a rule up from the artifact's candidates until it has this many strong/medium strings |
 | `STRING_MAX_LEN` | `80` | Longer strings are dropped as brittle (not URLs, registry keys or paths) |
 | `VALIDATE_RATE_LIMIT` | `10/minute` | Per user, for **Re-validate** and **Test on dataset** |
+| `LAB_ENABLED` / `LAB_ACCESS` | `false` / `admin` | Lab switch: use a lab at all, and by whom (`admin` or `all`) |
 | `KALI_HOST` / `KALI_USER` / `KALI_SSH_KEY` | – | The Kali lab VM (an IP inside `LAB_SUBNET`), its SSH user and private key path (forward slashes) |
 | `LAB_SUBNET` | – | The host-only lab network; anything outside it is refused |
 | `KALI_DATASET_DIR` | `/opt/smartyara-dataset` | Dataset folder on Kali |
@@ -746,9 +790,11 @@ python test_fixes_2b.py
 python test_phase2c.py
 python test_phase3a.py
 python test_phase3d.py
+python test_lab_switch.py
 ```
 
-`test_phase3d.py` mocks SSH and Kali: it never touches a sample or the lab.
+`test_phase3d.py` and `test_lab_switch.py` mock SSH and Kali: they never touch a
+sample or the lab.
 
 `test_phase2b.py` uses a fake Ollama and a tiny fake knowledge base, so it
 needs neither Ollama nor `rag/kb.sqlite`. `test_phase2c.py` uses mocked

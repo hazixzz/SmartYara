@@ -46,6 +46,8 @@ Linux lab VM**.
 ## Settings (`backend/.env`)
 
 ```
+LAB_ENABLED=true                # required: with the default (false) every SSH call is refused
+LAB_ACCESS=admin                # who may test in the app: admin or all
 KALI_HOST=192.168.150.30
 KALI_USER=smartyara
 KALI_SSH_KEY=C:/Users/<you>/.ssh/smartyara_kali
@@ -373,5 +375,6 @@ by the rule's owner or an admin. It is rate limited and audited.
 - A passing dataset test counts like a passing lab test for **high**
   confidence. High still also needs a TI-verified IOC, 0 clean hits and at
   least 3 strong/medium strings.
-- If Kali is unreachable, the endpoint returns 503 with the reason, and
-  nothing else breaks.
+- If the lab is switched off or not for this user, the endpoint returns 403.
+  If Kali is unreachable, it returns 503 with a short message, and nothing
+  else breaks.
