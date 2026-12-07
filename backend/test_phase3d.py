@@ -22,6 +22,8 @@ os.environ.update({
     # a lab config that exists only for these tests (SSH is mocked)
     "KALI_HOST": "192.168.150.30", "KALI_USER": "tester", "KALI_SSH_KEY": "C:/nokey",
     "LAB_SUBNET": "192.168.150.0/24",
+    # the lab is off by default since the lab switch; these tests are about the lab
+    "LAB_ENABLED": "true", "LAB_ACCESS": "all",
 })
 sys.path.insert(0, BACKEND)
 sys.path.insert(0, os.path.join(BACKEND, "eval", "dataset"))
@@ -431,7 +433,8 @@ def test_kali_unreachable_gives_a_clear_error_and_breaks_nothing():
     finally:
         subprocess.run = original
     assert r.status_code == 503, r.text
-    assert "unreachable" in r.json()["detail"] and "VM running" in r.json()["detail"]
+    assert "can't be reached" in r.json()["detail"]     # friendly, and no lab address
+    assert "192.168" not in r.text
     assert audits("rule_validate_failed")[-1]["environment"] == "dataset"
     v = client.get(f"/rules/{rid}/validation", headers=A)     # the rest still works
     assert v.status_code == 200 and v.json()["dataset"] is None

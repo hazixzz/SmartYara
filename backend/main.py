@@ -1,6 +1,8 @@
 from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from datetime import datetime, timedelta
@@ -21,10 +23,13 @@ from intel import enrich
 from intel.classify import TI_KINDS, classify_string
 from intel.ti import TI_CACHE_SCHEMA, TIConfig, lookup_strings, providers_status
 from validation.benign_scan import BENIGN_CACHE_SCHEMA, BenignCorpus
-from validation import env1, kali, sample_scan
+from validation import env1, kali, lab, sample_scan
+from log_safety import install as install_log_filter, log_line, mask_values
+from upload_check import REJECT_MESSAGE, detect_binary_type
 import sqlite3, os, hashlib, jwt, shutil, httpx, json, re, bcrypt, asyncio, time, uuid
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+install_log_filter()   # no keys, tokens, passwords or lab addresses in the logs
 
 # ── Startup checks: refuse to run with weak or missing secrets ───────────────
 GENERATE_SECRET_CMD = 'python -c "import secrets; print(secrets.token_urlsafe(48))"'
@@ -135,7 +140,8 @@ RULE_OPTIONS = {
 }
 VALIDATE_RATE_LIMIT = os.getenv("VALIDATE_RATE_LIMIT", "10/minute")   # per user
 MIN_JUSTIFICATION = 10   # characters, for each WARN row at approval
-# Phase 3D: the labelled dataset in the Kali lab VM (validation/kali.py)
+# Phase 3D: the labelled dataset in the Kali lab VM (validation/kali.py). Only
+# used when LAB_ENABLED=true; LAB_ACCESS says by whom (validation/lab.py)
 LAB_CONFIG = kali.LabConfig.from_env()
 DATASET_MIN_RECALL = float(os.getenv("DATASET_MIN_RECALL", "0.7"))
 VALIDATION_ENVIRONMENTS = ("env1", "dataset")
@@ -278,7 +284,7 @@ def _backup_before_migration(conn):
         return
     backup = f"{DB_PATH}.{datetime.now().strftime('%Y%m%d%H%M%S')}.bak"
     shutil.copy2(DB_PATH, backup)
-    print(f"[db] backed up database to {backup} before migrating")
+    log_line(f"[db] backed up database to {backup} before migrating")
 
 def init_db():
     conn = get_db()
@@ -547,7 +553,7 @@ def encrypt_existing_uploads() -> int:
     if done:
         audit(conn, "uploads_encrypted", details={"files": done})
         conn.commit()
-        print(f"[encrypt] encrypted {done} existing upload(s) in {UPLOAD_DIR}")
+        log_line(f"[encrypt] encrypted {done} existing upload(s) in {UPLOAD_DIR}")
     conn.close()
     return done
 
@@ -595,6 +601,19 @@ async def rate_limit_exceeded(request: Request, exc: RateLimitExceeded):
     return JSONResponse(status_code=429, content={
         "detail": f"Too many requests (limit: {exc.detail}). "
                   f"Please wait a minute and try again."})
+
+# ── Error responses: never a stack trace, path or secret ─────────────────────
+@app.exception_handler(Exception)
+async def unexpected_error(request: Request, exc: Exception):
+    # the details go to the (masked) server log only
+    return JSONResponse(status_code=500, content={
+        "detail": "Something went wrong on the server. Please try again."})
+
+@app.exception_handler(StarletteHTTPException)
+async def safe_http_exception(request: Request, exc: StarletteHTTPException):
+    if isinstance(exc.detail, str):
+        exc.detail = mask_values(exc.detail)
+    return await http_exception_handler(request, exc)
 
 # ── Current user and roles (misuse case: privilege escalation) ───────────────
 ROLES = ("analyst", "admin")
@@ -912,9 +931,9 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
             ollama_url=OLLAMA_URL, model=RAG_EMBED_MODEL, top_k=RAG_TOP_K,
             min_score=RAG_MIN_SCORE, overlap_weight=RAG_OVERLAP_WEIGHT)
         if skipped:
-            print(f"[rag] skipped: {skipped}")
+            log_line(f"[rag] skipped: {skipped}")
         elif not examples:
-            print(f"[rag] no knowledge-base rule scored >= {RAG_MIN_SCORE}; none used")
+            log_line(f"[rag] no knowledge-base rule scored >= {RAG_MIN_SCORE}; none used")
         info["rag_sources"] = [{"name": e["name"], "repository": e["repository"],
                                 "family": e.get("family"),
                                 "score": e["score"], "cosine": e.get("cosine"),
@@ -931,7 +950,7 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
             if GEMINI_FALLBACK_MODEL:
                 attempts.append(("gemini", GEMINI_FALLBACK_MODEL))
         else:
-            print("[gemini] skipped: GEMINI_API_KEY not set")
+            log_line("[gemini] skipped: GEMINI_API_KEY not set")
     if "ollama" in providers and OLLAMA_ENABLED:
         attempts.append(("ollama", OLLAMA_MODEL))
 
@@ -952,12 +971,12 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
 
         text, error = await call(prompt)
         if text is None:
-            print(f"[{provider}] {model}: {error}")
+            log_line(f"[{provider}] {model}: {error}")
             continue
         if not structured:
             rule_text, problem = _accept_raw_rule(text)
             if problem:
-                print(f"[{provider}] {model}: {problem}")
+                log_line(f"[{provider}] {model}: {problem}")
                 continue
             info["metrics"] = rule_builder.analyze_rule_text(rule_text, indicators, raw_text)
             return GenerationResult(rule_text, f"{provider}:{model}", info)
@@ -968,20 +987,20 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
                                                   technique_ids, generated_by, **accept_args)
         if problem:
             # one repair attempt: tell the same model what was wrong
-            print(f"[{provider}] {model}: {problem}; asking for one repair")
+            log_line(f"[{provider}] {model}: {problem}; asking for one repair")
             text, error = await call(prompt + _repair_request(problem))
             if text is None:
-                print(f"[{provider}] {model}: repair failed: {error}")
+                log_line(f"[{provider}] {model}: repair failed: {error}")
                 continue
             built, problem = await _accept_structured(text, filename, indicators, raw_text,
                                                       date, technique_ids, generated_by,
                                                       **accept_args)
             if problem:
-                print(f"[{provider}] {model}: repair still unusable: {problem}")
+                log_line(f"[{provider}] {model}: repair still unusable: {problem}")
                 continue
             info["repaired"] = True
         if built["notes"]:
-            print(f"[{provider}] {model}: builder: " + "; ".join(built["notes"]))
+            log_line(f"[{provider}] {model}: builder: " + "; ".join(built["notes"]))
         info.update(rationale=built["rationale"], notes=built["notes"],
                     metrics={k: built.get(k) for k in ("n_strings", "n_dropped",
                                                        "grounded_ratio", "condition_type",
@@ -994,7 +1013,7 @@ async def generate_yara_rule(filename: str, indicators: list[dict], raw_text: st
                         references=built["references"])
         return GenerationResult(built["rule_text"], generated_by, info)
 
-    print("[generate] no LLM produced a valid rule, using template")
+    log_line("[generate] no LLM produced a valid rule, using template")
     rule_text = _fallback_yara(filename, indicators, technique_ids)
     n = len(re.findall(r"^\s+\$s\d+ =", rule_text, re.M))
     info["rationale"] = (f"No language model produced a usable rule, so this is a template "
@@ -1059,7 +1078,7 @@ async def _accept_structured(text: str, filename: str, indicators: list[dict], r
         verdicts = await lookup_strings(list(verdicts), TI_CONFIG, target_family=family["name"],
                                         kinds=kinds, budget=1)
     if family["conflict"]:
-        print(f"[intel] family: {family['conflict']}")
+        log_line(f"[intel] family: {family['conflict']}")
 
     def assess(strings):
         hits = BENIGN.string_hits([s["value"] for s in strings])
@@ -1112,7 +1131,7 @@ async def _accept_structured(text: str, filename: str, indicators: list[dict], r
         second_scan = BENIGN.scan_rule(tighter["rule_text"])
         tightening = {"action": how, "first_scan_hits": first_scan["hits"],
                       "after_hits": second_scan["hits"]}
-        print(f"[benign] rule matched {len(first_scan['hits'])} clean file(s); {how}; "
+        log_line(f"[benign] rule matched {len(first_scan['hits'])} clean file(s); {how}; "
               f"now {len(second_scan['hits'])}")
         built = tighter
     built["family"] = family
@@ -1389,6 +1408,12 @@ def clean_display_name(filename: Optional[str]) -> str:
             name = name[:MAX_DISPLAY_NAME]
     return name
 
+class BinaryUpload(HTTPException):
+    """An executable, archive or other binary format (detected_type)."""
+    def __init__(self, detected_type: str):
+        super().__init__(status_code=400, detail=REJECT_MESSAGE)
+        self.detected_type = detected_type
+
 async def read_checked_upload(file: UploadFile) -> tuple[bytes, str]:
     """Returns (content, extension) or raises 400/413 for files we won't process."""
     display = clean_display_name(file.filename)
@@ -1404,6 +1429,9 @@ async def read_checked_upload(file: UploadFile) -> tuple[bytes, str]:
             raise HTTPException(status_code=413, detail=_too_large_message())
         chunks.append(chunk)
     content = b"".join(chunks)
+    detected = detect_binary_type(content)   # by content, whatever the file is called
+    if detected:
+        raise BinaryUpload(detected)
     if not content.strip():
         raise HTTPException(status_code=400, detail="File is empty")
     sample = content[:BINARY_SNIFF_BYTES]
@@ -1555,6 +1583,14 @@ def latest_validation(conn, rule) -> Optional[dict]:
     out["checklist"] = out["report"].get("checklist") or []
     out["checklist_status"] = env1.checklist_status(out["checklist"]) if out["checklist"] else None
     ds = latest_dataset_test(conn, rule)
+    if not ds and lab.known_unavailable():
+        # the stored row says "not run yet"; here it can't be run at all. Still a
+        # WARN, so approval with a justification works as before.
+        not_run = env1.dataset_row(None)["reason"]
+        out["checklist"] = [dict(r, reason=lab.MSG_ROW_UNAVAILABLE)
+                            if r["id"] == env1.DATASET_ROW[0] and r["reason"] == not_run else r
+                            for r in out["checklist"]]
+        out["report"]["checklist"] = out["checklist"]
     out["dataset"] = None if not ds else {
         k: ds.get(k) for k in ("validation_id", "created", "status", "reason", "family",
                                "dataset_family", "metrics", "confirmed_only", "min_recall",
@@ -1612,7 +1648,9 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
         content, ext = await read_checked_upload(file)
     except HTTPException as e:
         audit_now("upload_rejected", user=user, request=request,
-                  details={"filename": display_name, "reason": e.detail})
+                  details={"filename": display_name, "reason": e.detail,
+                           **({"detected_type": e.detected_type}
+                              if isinstance(e, BinaryUpload) else {})})
         raise
     filehash = hashlib.sha256(content).hexdigest()   # of the plaintext
     # never build the path from the client's filename
@@ -1938,7 +1976,7 @@ def _reanalyse_after_change(rule_id: int, user_id: Optional[int] = None):
     try:
         asyncio.run(refresh_rule_intel(rule_id, "cache", validate_as=user_id))
     except Exception as e:   # the edit is saved either way; the old validation is now stale
-        print(f"[intel] re-analysis of rule {rule_id} failed: {type(e).__name__}: {e}")
+        log_line(f"[intel] re-analysis of rule {rule_id} failed: {type(e).__name__}: {e}")
 
 @app.get("/rules/{rule_id}/versions")
 def list_versions(rule_id: int, user=Depends(get_current_user)):
@@ -2077,6 +2115,20 @@ def get_rule_validation(rule_id: int, user=Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Not validated yet")
     return _validation_response(validation)
 
+@app.get("/lab/status")
+def lab_status(user=Depends(get_current_user)):
+    """Can this user run lab tests right now? Never says where the lab is."""
+    return lab.status(user, LAB_CONFIG)
+
+def require_lab(user, request: Request, target: tuple, environment: str):
+    """403 (audited) unless the lab is enabled and this user may use it. Every
+    lab endpoint calls this first; it never connects to the lab."""
+    denied = lab.denied_reason(user)
+    if denied:
+        audit_now("lab_denied", user=user, request=request, target=target,
+                  details={"environment": environment, "reason": denied})
+        raise HTTPException(status_code=403, detail=denied)
+
 @app.post("/rules/{rule_id}/validate")
 @limiter.limit(lambda: VALIDATE_RATE_LIMIT, key_func=user_rate_key)
 async def validate_rule(rule_id: int, request: Request,
@@ -2091,6 +2143,8 @@ async def validate_rule(rule_id: int, request: Request,
     and the confidence use it. family overrides the rule's target family."""
     if environment not in VALIDATION_ENVIRONMENTS:
         raise HTTPException(status_code=400, detail="environment must be env1 or dataset")
+    if environment != "env1":
+        require_lab(user, request, ("rule", rule_id), environment)
     conn = get_db()
     rule = (_rule_for_owner_or_admin(conn, rule_id, user) if environment == "dataset"
             else _owned_rule(conn, rule_id, user))
@@ -2130,13 +2184,20 @@ async def _validate_on_dataset(rule, request: Request, user, family: Optional[st
         result = await asyncio.to_thread(sample_scan.dataset_test, rule["rule_text"], target,
                                          LAB_CONFIG, DATASET_MIN_RECALL)
     except kali.LabError as e:
+        why = lab.category(e)      # generic: the error itself names the host and paths
+        lab.remember(False, why)
         conn = get_db()
         audit(conn, "rule_validate_failed", user=user, request=request,
               target=("rule", rule["id"]),
-              details={"environment": "dataset", "error": str(e)[:300]})
+              details={"environment": "dataset", "error": why})
         conn.commit()
         conn.close()
-        raise HTTPException(status_code=503, detail=f"The labelled-dataset test could not run: {e}")
+        raise HTTPException(status_code=503, detail=lab.MSG_UNREACHABLE + (
+            f" (admin: {why})" if user.get("role") == "admin" else ""))
+    lab.remember(True)
+    # a compile error from YARA in the lab quotes the rule's path there
+    result["reason"] = re.sub(r"(?<![\w.])/(?:[\w.-]+/)+[\w.-]+", "rule",
+                              result.get("reason") or "")
     m = result.get("metrics") or {}
     conn = get_db()
     vid = store_dataset_test(conn, rule, result, user["id"])

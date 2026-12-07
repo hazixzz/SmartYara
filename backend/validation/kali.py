@@ -9,6 +9,7 @@ LAB_SUBNET (the host-only network) and refuses otherwise. SSH is key-only
 (BatchMode, so it can never stop at a password prompt).
 
 Settings (backend/.env):
+  LAB_ENABLED=true     (default false: every SSH call is refused)
   KALI_HOST=192.168.150.30    KALI_USER=smartyara
   KALI_SSH_KEY=C:/Users/<you>/.ssh/smartyara_kali    LAB_SUBNET=192.168.150.0/24
   KALI_DATASET_DIR=/opt/smartyara-dataset   (optional)
@@ -16,6 +17,8 @@ Settings (backend/.env):
 import hashlib, ipaddress, json, os, shlex, subprocess
 from dataclasses import dataclass
 from typing import Optional
+
+from validation import lab
 
 TOOL_LOCAL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                           "eval", "dataset", "kali_tool.py")
@@ -26,6 +29,9 @@ class LabError(Exception):
 
 class LabSafetyError(LabError):
     """The target is not inside the lab subnet: refuse to touch samples."""
+
+class LabDisabled(LabError):
+    """LAB_ENABLED is not true: no connection may be attempted."""
 
 class KaliUnreachable(LabError):
     """SSH to Kali failed (VM off, network down, key or host key problem)."""
@@ -73,6 +79,9 @@ def check_target(host: str, subnet: str) -> None:
         raise LabSafetyError(f"LAB_SUBNET {subnet} must be a small private network")
 
 def _ssh_base(cfg: LabConfig) -> list[str]:
+    # every SSH command is built here, so this is the one place to switch it off
+    if not lab.enabled():
+        raise LabDisabled("The lab is switched off: set LAB_ENABLED=true in backend/.env")
     if not cfg.configured:
         raise LabError("The lab is not configured: set KALI_HOST, KALI_USER, KALI_SSH_KEY "
                        "and LAB_SUBNET in backend/.env")
