@@ -35,6 +35,10 @@ class AutomatedReviewPanel extends StatelessWidget {
   // Phase 3D: test in Environment 1: Kali analysis lab (null = hidden)
   final bool kaliLabTesting;
   final VoidCallback? onKaliLabTest;
+  // Phase 3B: deploy to Environment 2: Ubuntu SIEM (Wazuh) (null = hidden;
+  // shown for approved rules when the lab can be used)
+  final bool siemDeploying;
+  final VoidCallback? onSiemDeploy;
 
   const AutomatedReviewPanel({
     super.key,
@@ -44,6 +48,8 @@ class AutomatedReviewPanel extends StatelessWidget {
     required this.onRevalidate,
     this.kaliLabTesting = false,
     this.onKaliLabTest,
+    this.siemDeploying = false,
+    this.onSiemDeploy,
   });
 
   static List<Map<String, dynamic>> maps(dynamic list) =>
@@ -90,6 +96,16 @@ class AutomatedReviewPanel extends StatelessWidget {
                 label: const Text('Test in Kali analysis lab',
                     style: TextStyle(color: _cyan)),
               ),
+            if (onSiemDeploy != null)
+              TextButton.icon(
+                onPressed: (siemDeploying || revalidating) ? null : onSiemDeploy,
+                icon: siemDeploying
+                    ? const SizedBox(
+                        width: 12, height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: _cyan))
+                    : const Icon(Icons.shield_outlined, size: 16, color: _cyan),
+                label: const Text('Deploy to Ubuntu SIEM', style: TextStyle(color: _cyan)),
+              ),
             TextButton.icon(
               onPressed: revalidating ? null : onRevalidate,
               icon: revalidating
@@ -129,7 +145,11 @@ class AutomatedReviewPanel extends StatelessWidget {
               _kaliLabBox(Map<String, dynamic>.from(v['kali_lab'])),
             ] else
               _environmentLine(kaliLabName, null, _kaliLabReason(rows)),
-            _environmentLine(ubuntuSiemName, null, 'not run yet'),
+            if (v['ubuntu_siem'] != null) ...[
+              const SizedBox(height: 6),
+              _siemBox(Map<String, dynamic>.from(v['ubuntu_siem'])),
+            ] else
+              _environmentLine(ubuntuSiemName, null, _rowReason(rows, 'ubuntu_siem')),
             const SizedBox(height: 10),
             ...rows.map(_row),
             if (rules.length > 1) ...[
@@ -182,9 +202,70 @@ class AutomatedReviewPanel extends StatelessWidget {
 
   // Why Environment 1 has no result: the checklist row says it (not run yet,
   // or not available on this server).
-  static String _kaliLabReason(List<Map<String, dynamic>> rows) {
-    final row = rows.where((r) => r['id'] == 'kali_lab');
+  static String _kaliLabReason(List<Map<String, dynamic>> rows) => _rowReason(rows, 'kali_lab');
+
+  static String _rowReason(List<Map<String, dynamic>> rows, String id) {
+    final row = rows.where((r) => r['id'] == id);
     return row.isEmpty ? 'not run yet' : '${row.first['reason'] ?? 'not run yet'}';
+  }
+
+  // The latest Environment 2 (Ubuntu SIEM (Wazuh)) test of this exact rule
+  // text: one line per harmless file dropped into the monitored folder.
+  Widget _siemBox(Map<String, dynamic> d) {
+    final status = d['status'] as String?;
+    final files = maps(d['files']);
+    String kind(dynamic k) => '$k'.replaceAll('_', '-');
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Colors.black26,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: statusColor(status).withValues(alpha: 0.4)),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Icon(statusIcon(status), color: statusColor(status), size: 16),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text('$ubuntuSiemName — Wazuh alerts (level 12, group yara)',
+                style: const TextStyle(
+                    color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+          ),
+          const SizedBox(width: 8),
+          Text('${d['created'] ?? ''} UTC',
+              style: const TextStyle(color: Colors.white38, fontSize: 11)),
+        ]),
+        const SizedBox(height: 6),
+        ...files.map((f) {
+          final alerted = f['alerted'] == true;
+          final bad = f['agree'] == false ||
+              (f['expect_alert'] == false && alerted);
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 2),
+            child: Text.rich(TextSpan(children: [
+              TextSpan(
+                  text: '${kind(f['kind'])}${f['family'] != null ? ' (${f['family']})' : ''}: ',
+                  style: const TextStyle(color: Colors.white54, fontSize: 11)),
+              TextSpan(
+                  text: alerted
+                      ? 'alert${f['latency_s'] != null ? ' after ${f['latency_s']} s' : ''}'
+                      : 'no alert',
+                  style: TextStyle(
+                      color: bad ? Colors.redAccent : Colors.white, fontSize: 11)),
+              TextSpan(
+                  text: '  ·  direct yara scan: '
+                      '${f['direct_match'] == true ? 'match' : 'no match'}'
+                      '${f['agree'] == true ? ' (agrees)' : ' (DISAGREES)'}',
+                  style: const TextStyle(color: Colors.white38, fontSize: 11)),
+            ])),
+          );
+        }),
+        const SizedBox(height: 4),
+        Text('${d['reason'] ?? ''}',
+            style: TextStyle(color: statusColor(status).withValues(alpha: 0.85), fontSize: 11)),
+      ]),
+    );
   }
 
   // The latest Environment 1 (Kali analysis lab) test of this exact rule text,

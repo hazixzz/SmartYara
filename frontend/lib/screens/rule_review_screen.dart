@@ -51,6 +51,8 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   bool _refreshingIntel = false;
   bool _kaliLabTesting = false;
   bool _labCanUse = false;   // only hides the button; the server enforces it
+  bool _siemDeploying = false;
+  bool _siemCanUse = false;  // Environment 2; likewise only hides the button
 
   bool get _dirty => _editor.text != _savedText;
   bool get _isValid => _rule?['is_valid'] == 1 || _rule?['is_valid'] == true;
@@ -74,11 +76,14 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   }
 
   Future<void> _checkLab() async {
-    final ok = await ApiService.canUseLab();
+    final access = await ApiService.labAccess();
     if (!mounted) return;
-    setState(() => _labCanUse = ok);
-    // the check may have found the lab unavailable, which the checklist shows
-    if (!ok) _loadValidation();
+    setState(() {
+      _labCanUse = access['kali'] == true;
+      _siemCanUse = access['siem'] == true;
+    });
+    // the check may have found a lab unavailable, which the checklist shows
+    if (!_labCanUse || !_siemCanUse) _loadValidation();
   }
 
   @override
@@ -193,6 +198,27 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
       if (mounted) _snack('$e', error: true);
     } finally {
       if (mounted) setState(() => _kaliLabTesting = false);
+    }
+  }
+
+  // Environment 2: Ubuntu SIEM (Wazuh): deploys the approved rule to the
+  // Wazuh manager and tests it with harmless files; the server then re-runs
+  // static validation (checklist row and confidence).
+  Future<void> _deployToSiem() async {
+    setState(() => _siemDeploying = true);
+    _snack('Deploying to the Ubuntu SIEM and testing it (about a minute)...');
+    try {
+      final v = await ApiService.deployToSiem(_ruleId);
+      if (!mounted) return;
+      setState(() => _validation = v);
+      final d = v['ubuntu_siem'] as Map<String, dynamic>?;
+      _snack('Ubuntu SIEM ${'${d?['status'] ?? '?'}'.toUpperCase()}: ${d?['reason'] ?? ''}',
+          error: d?['status'] == 'fail');
+      _loadIntel();
+    } catch (e) {
+      if (mounted) _snack('$e', error: true);
+    } finally {
+      if (mounted) setState(() => _siemDeploying = false);
     }
   }
 
@@ -390,6 +416,8 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
                   onRevalidate: _revalidate,
                   kaliLabTesting: _kaliLabTesting,
                   onKaliLabTest: (_labCanUse && _isValid && !_dirty) ? _testInKaliLab : null,
+                  siemDeploying: _siemDeploying,
+                  onSiemDeploy: (_siemCanUse && _approved && !_dirty) ? _deployToSiem : null,
                 ),
                 const SizedBox(height: 20),
                 if (_intel != null) ...[
