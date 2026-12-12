@@ -25,6 +25,7 @@ import rule_builder as rb
 from intel.classify import brittle_reason
 from intel.confidence import calibrate
 from intel.filetype import TYPE_GUARDS, guard_in_condition
+from yara_safe import INCLUDE_MESSAGE, clean_error, has_include, safe_compile, yara_x_compiler
 
 REQUIRED_META = ("description", "author", "date", "generated_by", "threat_level",
                  "target_type", "confidence")
@@ -80,10 +81,10 @@ def compile_yara_python(text: str) -> tuple[str, str]:
     except ImportError:
         return "warn", "yara-python is not installed"
     try:
-        yara.compile(source=text)
+        safe_compile(source=text)
         return "pass", "compiles with yara-python"
     except Exception as e:
-        return "fail", f"yara-python: {e}"
+        return "fail", f"yara-python: {clean_error(e)}"
 
 def compile_yara_x(text: str) -> tuple[str, str, list]:
     try:
@@ -92,7 +93,9 @@ def compile_yara_x(text: str) -> tuple[str, str, list]:
         return "warn", (f"YARA-X is not installed (pip install yara-x=={YARA_X_VERSION}); "
                         f"compatibility with YARA-X not checked"), []
     try:
-        compiler = yara_x.Compiler()
+        if has_include(text):
+            raise ValueError(INCLUDE_MESSAGE)
+        compiler = yara_x_compiler()       # includes switched off
         compiler.add_source(text)
         compiler.build()
         warnings = [str(w.get("title") if isinstance(w, dict) else w)
@@ -380,7 +383,7 @@ def _attack_mapping(intel: dict) -> dict:
 def _self_check(rule_text: str, artifact_text: str) -> dict:
     try:
         import yara
-        hits = yara.compile(source=strip_type_guards(rule_text)).match(
+        hits = safe_compile(source=strip_type_guards(rule_text)).match(
             data=(artifact_text or "").encode("utf-8", "ignore"))
         matched = [m.rule for m in hits]
     except Exception as e:

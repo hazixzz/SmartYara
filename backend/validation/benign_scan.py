@@ -13,6 +13,8 @@ from typing import Optional
 
 import yara
 
+from yara_safe import safe_compile
+
 BENIGN_CACHE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS benign_cache (
     value      TEXT NOT NULL,       -- the string, lower-cased
@@ -107,7 +109,7 @@ class BenignCorpus:
             source = "\n".join(
                 f'rule c{i} {{ strings: $a = "{_escape(v)}" ascii wide nocase condition: $a }}'
                 for i, v in enumerate(batch))
-            rules = yara.compile(source=source)
+            rules = safe_compile(source=source)
             counts = [0] * len(batch)
             for path in self.files:
                 try:
@@ -128,7 +130,7 @@ class BenignCorpus:
                   "corpus_sig": self.signature, "folder": self.folder}
         if not self.available:
             return result
-        rules = yara.compile(source=rule_text)
+        rules = safe_compile(source=rule_text)
         for path in self.files:
             try:
                 matches = rules.match(filepath=path, timeout=SCAN_TIMEOUT)

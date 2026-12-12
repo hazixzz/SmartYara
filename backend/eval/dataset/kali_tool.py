@@ -331,10 +331,17 @@ def parse_yara_output(lines, with_strings: bool) -> dict:
         hits.setdefault(current, set())
     return hits
 
+# the yara command line follows include "file" lines and can't be told not to
+_INCLUDE = re.compile(r'^\s*include\s*"', re.M)
+
 def _check_rules(rules: list[dict]) -> tuple[list[dict], list[dict]]:
     good, bad = [], []
     with tempfile.NamedTemporaryFile(dir=SHM, prefix=TMP_PREFIX) as empty:
         for r in rules:
+            with open(r["path"], encoding="utf-8", errors="replace") as f:
+                if _INCLUDE.search(f.read()):
+                    bad.append({"ns": r["ns"], "error": "include directives are not allowed"})
+                    continue
             proc = subprocess.run(["yara", "-w", r["path"], empty.name], capture_output=True,
                                   text=True, timeout=300)
             if proc.returncode == 0:

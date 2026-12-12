@@ -26,6 +26,7 @@ from validation.benign_scan import BENIGN_CACHE_SCHEMA, BenignCorpus
 from validation import env1, kali, lab, sample_scan
 from log_safety import install as install_log_filter, log_line, mask_values
 from upload_check import REJECT_MESSAGE, detect_binary_type
+from yara_safe import INCLUDE_MESSAGE, clean_error, has_include, safe_compile
 import sqlite3, os, hashlib, jwt, shutil, httpx, json, re, bcrypt, asyncio, time, uuid
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
@@ -1378,7 +1379,15 @@ def _fallback_yara(filename: str, indicators: list[dict],
             f'}}')
 
 # ── YARA validation ───────────────────────────────────────────────────────────
+def reject_includes(rule_text: Optional[str]):
+    """422 for rule text with a YARA include directive (it would make the
+    compiler read files from this machine). Called before anything else."""
+    if has_include(rule_text or ""):
+        raise HTTPException(status_code=422, detail=INCLUDE_MESSAGE)
+
 def validate_yara(rule_text: str) -> tuple[bool, str]:
+    if has_include(rule_text):
+        return False, INCLUDE_MESSAGE
     try:
         import yara
     except ImportError:
@@ -1387,10 +1396,10 @@ def validate_yara(rule_text: str) -> tuple[bool, str]:
             return True, "Basic structure check passed (yara-python not installed)"
         return False, "Invalid YARA structure"
     try:
-        yara.compile(source=rule_text)
+        safe_compile(source=rule_text)
         return True, "Rule compiled successfully"
     except Exception as e:
-        return False, str(e)
+        return False, clean_error(e)
 
 # ── Artifact routes ───────────────────────────────────────────────────────────
 def clean_display_name(filename: Optional[str]) -> str:
@@ -1943,6 +1952,7 @@ def edit_rule(rule_id: int, req: RuleEditRequest, request: Request,
     rule_text = req.rule_text.strip()
     if not rule_text:
         raise HTTPException(status_code=400, detail="Rule text is empty")
+    reject_includes(rule_text)
     if len(rule_text.encode()) > MAX_RULE_BYTES:
         raise HTTPException(status_code=413,
                             detail=f"Rule is too long (max {MAX_RULE_BYTES // 1024} KB)")
@@ -2013,6 +2023,9 @@ def restore_version(rule_id: int, version: int, request: Request,
     if not old:
         conn.close()
         raise HTTPException(status_code=404, detail="Version not found")
+    if has_include(old["rule_text"]):
+        conn.close()
+        reject_includes(old["rule_text"])
     if old["rule_text"].strip() == (rule["rule_text"] or "").strip():
         conn.close()
         raise HTTPException(status_code=400,
@@ -2042,6 +2055,9 @@ def approve_rule(rule_id: int, req: ApproveRequest, request: Request,
     if rule["status"] == "approved":
         conn.close()
         raise HTTPException(status_code=409, detail="Rule is already approved")
+    if has_include(rule["rule_text"]):
+        conn.close()
+        reject_includes(rule["rule_text"])
     is_valid, msg = validate_yara(rule["rule_text"] or "")
     if not is_valid:
         conn.close()
@@ -2149,6 +2165,7 @@ async def validate_rule(rule_id: int, request: Request,
     rule = (_rule_for_owner_or_admin(conn, rule_id, user) if environment == "dataset"
             else _owned_rule(conn, rule_id, user))
     conn.close()
+    reject_includes(rule["rule_text"])     # a rule stored before includes were blocked
     if not rule["is_valid"]:
         raise HTTPException(status_code=400, detail="The rule does not compile; fix it first")
     if environment == "dataset":
@@ -2301,6 +2318,9 @@ def export_rule(rule_id: int, request: Request, user=Depends(get_current_user)):
     if rule["status"] != "approved":
         conn.close()
         raise HTTPException(status_code=409, detail="Only approved rules can be exported")
+    if has_include(rule["rule_text"]):
+        conn.close()
+        reject_includes(rule["rule_text"])
     match = re.search(r'\brule\s+([A-Za-z_]\w*)', rule["rule_text"])
     name = match.group(1) if match else f"smartyara_rule_{rule_id}"
     audit(conn, "rule_export", user=user, request=request, target=("rule", rule_id),

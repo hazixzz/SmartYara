@@ -177,6 +177,7 @@ If `flutter` is not recognized, make sure the Flutter SDK is installed and the `
 | Content check: executables, archives, Office/OLE files and PDFs are refused by their bytes, whatever the file is called; the detected type is audited | Uploading a malware sample renamed to `.txt` |
 | Log filter (`log_safety.py`) hides keys, tokens, passwords, Authorization headers, SSH key paths and the lab host; error responses carry no stack trace | Secrets leaking through logs or errors |
 | Lab switch, off by default | Reaching the malware lab from an ordinary account |
+| YARA `include` directives refused (422 "include directives are not allowed"); every compile goes through `yara_safe.py` with includes switched off (yara-python and YARA-X), and YARA errors carry no file names | Reading files on the server through a rule |
 
 **Roles.** Registration always creates an `analyst`; the role can't be chosen
 by the client. Admins manage users in **Admin → Manage Users**: create users,
@@ -791,6 +792,7 @@ python test_phase2c.py
 python test_phase3a.py
 python test_phase3d.py
 python test_lab_switch.py
+python test_yara_includes.py
 ```
 
 `test_phase3d.py` and `test_lab_switch.py` mock SSH and Kali: they never touch a

@@ -119,8 +119,9 @@ def parse_rule(raw: dict) -> dict:
 
 def compiles(text: str) -> bool:
     import yara
+    from yara_safe import safe_compile
     try:
-        yara.compile(source="\n".join(f'import "{m}"' for m in YARA_MODULES) + "\n" + text)
+        safe_compile(source="\n".join(f'import "{m}"' for m in YARA_MODULES) + "\n" + text)
         return True
     except yara.Error:
         return False

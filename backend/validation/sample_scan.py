@@ -25,6 +25,8 @@ from typing import Optional
 
 import yara
 
+from yara_safe import INCLUDE_MESSAGE, has_include, safe_compile
+
 SCAN_TIMEOUT = 10
 DATASET_MIN_RECALL = float(os.getenv("DATASET_MIN_RECALL", "0.7"))
 CLEAN_SETS = ["clean:windows", "clean:linux"]
@@ -44,7 +46,7 @@ def scan_samples(rule_text: str, folder: str, target_family: Optional[str] = Non
     """{"files_scanned", "by_family": {family: {"total", "detected"}},
     "detected": [...], "missed": [...], "target_family_recall"}"""
     from intel.ti import same_family
-    rules = yara.compile(source=rule_text)
+    rules = safe_compile(source=rule_text)
     by_family = defaultdict(lambda: {"total": 0, "detected": 0})
     detected, missed, scanned = [], [], 0
     for entry in load_manifest(folder):
@@ -188,6 +190,9 @@ def dataset_test(rule_text: str, family: Optional[str], cfg=None,
     any rule matching a clean file or another family counts as a false
     positive. Raises kali.LabError (e.g. KaliUnreachable) on lab problems."""
     from validation import kali
+    if has_include(rule_text):
+        # the yara command line on Kali has no switch to turn includes off
+        raise ValueError(INCLUDE_MESSAGE)
     cfg = cfg or kali.LabConfig.from_env()
     started = time.time()
     manifest = kali.tool(cfg, "manifest", timeout=120)["rows"]

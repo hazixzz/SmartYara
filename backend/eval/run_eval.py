@@ -43,6 +43,7 @@ os.environ["ADMIN_PASSWORD"] = ""
 sys.path.insert(0, BACKEND)
 import main   # noqa: E402
 import yara   # noqa: E402
+from yara_safe import safe_compile   # noqa: E402
 from validation import env1   # noqa: E402
 
 DEFAULT_CONFIGS = ["gemini:structured:rag", "gemini:raw:norag",
@@ -183,7 +184,7 @@ async def run_one(artifact: str, data: bytes, config: dict, use_nlp: bool) -> di
                                      for s in info.get("rag_sources") or [])}
 
 def scan(rule_text: str, files: dict[str, bytes]) -> list[str]:
-    rules = yara.compile(source=rule_text)
+    rules = safe_compile(source=rule_text)
     return [name for name, data in files.items() if rules.match(data=data)]
 
 def rule_signature(rule_text: str) -> dict:
