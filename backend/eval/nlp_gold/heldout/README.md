@@ -13,8 +13,11 @@ misses), so it stays a fair test.
    vendor blog, a CISA advisory, a DFIR write-up. Choose ones with a mix of
    indicators, ideally some defanged (`hxxp`, `[.]`) and some "legitimate" /
    "benign" mentions. Don't take texts already used in SmartYARA.
-2. **Save it** as `texts/<short_name>.txt` (UTF-8, text only). Keep the
-   wording exactly as published.
+2. **Save it** as `texts/<short_name>.txt` (UTF-8, text only), or keep the
+   original report as `texts/<short_name>.pdf`: a PDF is read through the
+   same isolated extraction and cleaning as an upload. Keep the wording
+   exactly as published (for a PDF, annotate what the report says; check
+   the extracted text with "View extracted text" if in doubt).
 3. **Copy the template:** `TEMPLATE.json` → `<short_name>.json` in this
    folder. Set `artifact` to `eval/nlp_gold/heldout/texts/<short_name>.txt`
    and `source` to the report's URL.

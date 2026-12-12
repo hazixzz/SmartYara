@@ -43,6 +43,8 @@ main = run_eval.main
 import nlp   # noqa: E402
 from nlp.patterns import refang   # noqa: E402
 from rule_builder import benign_context   # noqa: E402
+import pdf_fixtures   # noqa: E402
+import pdf_text   # noqa: E402
 
 METHODS = ("regex", "spaCy", "merged")
 TYPES = ("ip_address", "ipv6", "domain", "url", "onion", "email", "hash", "file", "file_path",
@@ -65,13 +67,21 @@ def load_gold(folders=(GOLD_DIR, os.path.join(GOLD_DIR, "private"))) -> list[dic
             if not os.path.exists(path):
                 print(f"skipped {f}: {g['artifact']} not found")
                 continue
-            with open(path, encoding="utf-8", errors="ignore") as fh:
-                g["text"] = fh.read()
+            g["text"] = read_artifact(path)
             g["name"] = os.path.splitext(os.path.basename(g["artifact"]))[0]
             g["private"] = bool(g.get("private"))
             g["indicators"] = with_implied(g["indicators"])
             out.append(g)
     return out
+
+def read_artifact(path: str) -> str:
+    """A text artifact, or a PDF through the app's isolated extraction and
+    cleaning (pdf_text), exactly as an upload would be read."""
+    if path.lower().endswith(".pdf"):
+        with open(path, "rb") as fh:
+            return pdf_text.extract(fh.read()).text
+    with open(path, encoding="utf-8", errors="ignore") as fh:
+        return fh.read()
 
 def with_implied(items: list[dict]) -> list[dict]:
     """+ the host of each URL / e-mail and the file name of each path (README)."""
@@ -229,6 +239,54 @@ async def downstream(golds: list[dict]) -> list[dict]:
                   f"benign_in_rule={rows[-1]['benign_in_rule']}")
     return rows
 
+# ── the same report as .txt and as .pdf ─────────────────────────────────────
+def pdf_check(golds: list[dict]) -> dict:
+    """Lay each development text out as a PDF (wrapped at 80 characters, so
+    long URLs / hashes / paths are cut across lines; header, footer, page
+    numbers), extract it like an upload and compare the merged NLP results
+    with the .txt version against the same gold."""
+    rows = []
+    for g in golds:
+        pdf = pdf_fixtures.text_to_pdf(g["text"])
+        got = pdf_text.extract(pdf)
+        row = {"artifact": g["name"], "private": g["private"], "pages": got.n_pages}
+        for label, text in (("txt", g["text"]), ("pdf", got.text)):
+            pred = [p for p in nlp.extract_sync(text, mode="spacy")["indicators"]
+                    if p["type"] in TYPES]
+            pairs, missed, extra = match(g["indicators"], pred)
+            row[label] = {"tp": len(pairs), "fp": len(extra), "fn": len(missed),
+                          "missed": {norm(m["type"], m["value"]) for m in missed}}
+        row["lost"] = sorted(row["pdf"]["missed"] - row["txt"]["missed"])
+        row["gained"] = sorted(row["txt"]["missed"] - row["pdf"]["missed"])
+        rows.append(row)
+    return {"rows": rows}
+
+def pdf_section(check: dict) -> list[str]:
+    rows = check["rows"]
+    L = ["", "## 8. Same report as .txt vs .pdf (does extraction lose indicators?)", "",
+         "Each development text laid out as a PDF (80-character lines, so long URLs, paths "
+         "and hashes are cut across lines; repeated header / footer; page numbers), read "
+         "through the upload's isolated extraction and cleaning, then the merged NLP stage. "
+         "Scored against the same gold.", "",
+         "| Artifact | Pages | .txt recall | .pdf recall | .txt F1 | .pdf F1 | Lost in PDF |",
+         "|---|---|---|---|---|---|---|"]
+    tot = {"txt": [0, 0, 0], "pdf": [0, 0, 0]}
+    for r in rows:
+        cells = []
+        for label in ("txt", "pdf"):
+            d = r[label]
+            tot[label] = [a + b for a, b in zip(tot[label], (d["tp"], d["fp"], d["fn"]))]
+        rt, rp = prf(r["txt"]["tp"], r["txt"]["fp"], r["txt"]["fn"]),             prf(r["pdf"]["tp"], r["pdf"]["fp"], r["pdf"]["fn"])
+        lost = "-" if not r["lost"] else (f"{len(r['lost'])}" if r["private"]
+                                         else "; ".join(r["lost"]))
+        name = r["artifact"] + (" (private)" if r["private"] else "")
+        L.append(f"| {name} | {r['pages']} | {pct(rt[1])} | {pct(rp[1])} | {pct(rt[2])} | "
+                 f"{pct(rp[2])} | {lost} |")
+    t, p = prf(*tot["txt"]), prf(*tot["pdf"])
+    L.append(f"| **all** | | {pct(t[1])} | {pct(p[1])} | {pct(t[2])} | {pct(p[2])} | "
+             f"{sum(len(r['lost']) for r in rows)} |")
+    return L
+
 # ── report ───────────────────────────────────────────────────────────────────
 def context_stats(ctx: list) -> dict:
     """Over (gold, predicted) context pairs: overall accuracy, and for each
@@ -316,7 +374,7 @@ def conclusion(res: dict, down) -> str:
     return text
 
 def write(res: dict, golds: list[dict], down: list[dict] | None, *, baseline=None,
-          heldout=None, down_note: str = ""):
+          heldout=None, down_note: str = "", pdfcheck=None):
     os.makedirs(os.path.join(OUT_DIR, "private"), exist_ok=True)
     n_items = sum(len(g["indicators"]) for g in golds)
     L = ["# NLP stage evaluation (Phase 2D, Objective 1)", "",
@@ -418,6 +476,8 @@ def write(res: dict, golds: list[dict], down: list[dict] | None, *, baseline=Non
                 r = next(x for x in down if x["artifact"] == g["name"] and x["method"] == label)
                 cells.append(f"{r['static_status']}, {r['n_strong_medium']}, {r['benign_in_rule']}")
             L.append(f"| {g['name']}{' (private)' if g['private'] else ''} | " + " | ".join(cells) + " |")
+    if pdfcheck:
+        L += pdf_section(pdfcheck)
     L += ["", "## Which method is most effective", "", conclusion(res, down), ""]
     if heldout == "empty":
         L += ["", "## Held-out check (annotated independently, never tuned on)", "",
@@ -462,6 +522,8 @@ def main_cli():
                          "(DATE: when they were generated, shown in the summary)")
     ap.add_argument("--heldout", action="store_true",
                     help="also score eval/nlp_gold/heldout/ (separately, totals only)")
+    ap.add_argument("--no-pdf-check", action="store_true",
+                    help="skip the .txt vs .pdf extraction check")
     ap.add_argument("--compare-with", metavar="RESULTS_JSON",
                     help="an older results.json: adds a before/after context table")
     args = ap.parse_args()
@@ -485,7 +547,9 @@ def main_cli():
                 "context logic may have changed since).")
     else:
         down = asyncio.run(downstream(golds)) if args.downstream else None
-    path = write(res, golds, down, baseline=baseline, heldout=heldout, down_note=note)
+    pdfcheck = None if args.no_pdf_check else pdf_check(golds)
+    path = write(res, golds, down, baseline=baseline, heldout=heldout, down_note=note,
+                 pdfcheck=pdfcheck)
     print(open(path, encoding="utf-8").read())
     print(f"written: {path}")
 

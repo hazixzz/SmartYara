@@ -94,7 +94,7 @@ Before: nearest cue word wins (an activity verb like "contacts" counted as malic
 
 ## 7. Downstream: rules generated from regex vs merged indicators
 
-Gemini (`gemini-3.6-flash`), temperature 0, structured output, RAG on, string tiers; one run per artifact and method. "Benign in rule" = gold benign-context indicators used as rule strings ("strong" = as a strong string). Rows from the run of 2026-12-13 (before this follow-up) (the rules were not generated again; the context logic may have changed since).
+Gemini (`gemini-3.6-flash`), temperature 0, structured output, RAG on, string tiers; one run per artifact and method. "Benign in rule" = gold benign-context indicators used as rule strings ("strong" = as a strong string). Rows from the run of 2026-12-13 (before the context follow-up) (the rules were not generated again; the context logic may have changed since).
 
 | Method | Rules | Static PASS / WARN / FAIL | Mean strong+medium | Mean strong | Mean grounded | Benign in rule (strong) | Model failed |
 |---|---|---|---|---|---|---|---|
@@ -112,6 +112,23 @@ Gemini (`gemini-3.6-flash`), temperature 0, structured output, RAG on, string ti
 | soc_ticket_triage_notes | warn, 7, 1 | warn, 7, 0 |
 | ti_blog_loader_campaign | warn, 6, 1 | warn, 7, 0 |
 | LockBit (private) | pass, 12, 0 | pass, 12, 0 |
+
+## 8. Same report as .txt vs .pdf (does extraction lose indicators?)
+
+Each development text laid out as a PDF (80-character lines, so long URLs, paths and hashes are cut across lines; repeated header / footer; page numbers), read through the upload's isolated extraction and cleaning, then the merged NLP stage. Scored against the same gold.
+
+| Artifact | Pages | .txt recall | .pdf recall | .txt F1 | .pdf F1 | Lost in PDF |
+|---|---|---|---|---|---|---|
+| credential_stealer_browser_log | 1 | 81% | 81% | 85% | 85% | - |
+| injection_runkey_report | 1 | 93% | 93% | 97% | 97% | - |
+| keylogger_api_log | 1 | 84% | 84% | 91% | 91% | - |
+| linux_botnet_advisory | 1 | 75% | 75% | 86% | 86% | - |
+| ransomware_note_encryption_log | 1 | 89% | 89% | 92% | 92% | - |
+| rat_c2_beacon_log | 1 | 92% | 92% | 88% | 88% | - |
+| soc_ticket_triage_notes | 1 | 95% | 95% | 95% | 95% | - |
+| ti_blog_loader_campaign | 1 | 92% | 92% | 96% | 96% | - |
+| LockBit (private) | 3 | 91% | 89% | 91% | 88% | 1 |
+| **all** | | 88% | 88% | 91% | 90% | 1 |
 
 ## Which method is most effective
 

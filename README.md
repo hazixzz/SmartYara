@@ -178,9 +178,11 @@ If `flutter` is not recognized, make sure the Flutter SDK is installed and the `
 
 ## Features
 
-- **Upload checks:** only text files (`.txt .log .json .csv .xml .md`), at most
-  `MAX_UPLOAD_MB` (default 5 MB); empty and binary files are rejected. Files are
-  stored as `uploads/<random-id>.<ext>`, never under the name the client sent.
+- **Upload checks:** text reports (`.txt .log .json .csv .xml .md`) and PDF
+  reports, at most `MAX_UPLOAD_MB` (default 5 MB); empty and other binary files
+  are rejected. PDFs are read text-only in an isolated process (see **PDF
+  threat reports**). Files are stored as `uploads/<random-id>.<ext>`, never
+  under the name the client sent.
 - **Rule generation:** Gemini → optional second Gemini model → local Ollama model
   → fallback template. Each rule records which one wrote it (`generated_by`).
 - **Edit & validate:** edits are saved only if they compile with yara-python.
@@ -210,7 +212,8 @@ If `flutter` is not recognized, make sure the Flutter SDK is installed and the `
 | Uploaded files encrypted at rest (Fernet) | Exfiltrating artifacts from disk |
 | CORS limited to the app's own origins | Other websites calling the API from a user's browser |
 | Upload type/size/binary checks, random stored names (Phase 1) | Uploading a malicious file |
-| Content check: executables, archives, Office/OLE files and PDFs are refused by their bytes, whatever the file is called; the detected type is audited | Uploading a malware sample renamed to `.txt` |
+| Content check: executables, archives and Office/OLE files are refused by their bytes, whatever the file is called; a `.pdf` must start with `%PDF-`; the detected type is audited | Uploading a malware sample renamed to `.txt` or `.pdf` |
+| PDFs parsed text-only in an isolated, resource-limited process (timeout, memory, CPU; no JavaScript, no attachments, no rendering); encrypted, oversized and scanned PDFs refused | Malicious upload: a weaponised PDF report |
 | Log filter (`log_safety.py`) hides keys, tokens, passwords, Authorization headers, SSH key paths and the lab host; error responses carry no stack trace | Secrets leaking through logs or errors |
 | Lab switch, off by default | Reaching the malware lab from an ordinary account |
 | YARA `include` directives refused (422 "include directives are not allowed"); every compile goes through `yara_safe.py` with includes switched off (yara-python and YARA-X), and YARA errors carry no file names | Reading files on the server through a rule |
@@ -250,6 +253,75 @@ it is untrusted data. Every generated rule must still compile.
 
 **Sessions.** Changing your password (key icon on the dashboard) or an admin
 resetting it signs out every existing session of that account.
+
+---
+
+## PDF threat reports
+
+Text reports (`.txt .log .json .csv .xml .md`) and **PDF reports** are
+accepted. PDFs are a common malware carrier, so an uploaded PDF is treated as
+untrusted and the app process never parses it.
+
+**Accepted:** a `.pdf` file whose bytes start with `%PDF-` (at byte 0; junk in
+front, as in polyglot files, is refused). A `.pdf` without that header, or an
+executable / archive renamed `.pdf`, is refused like any other binary; a PDF
+under a text extension (`report.txt`) is still refused.
+
+**Isolated extraction** ("Isolated Sandbox" in the FYP1 architecture,
+`backend/pdf_text/`): the bytes go to a separate Python process
+(`pdf_text/worker.py`, started with `-E -B` in an empty temporary folder),
+which returns only plain page text as JSON. It uses **pypdf** and only calls
+`page.extract_text()`: nothing is rendered, PDF JavaScript is never run (pypdf
+has no JavaScript engine) and embedded files / attachments are never opened.
+
+| Limit | Default | Setting |
+|---|---|---|
+| Upload size | 5 MB | `MAX_UPLOAD_MB` |
+| Pages | 50 | `PDF_MAX_PAGES` |
+| Wall-clock time, then the process is killed | 20 s | `PDF_TIMEOUT` |
+| Extracted characters | 500,000 | `PDF_MAX_CHARS` |
+| Memory of the extraction process | 512 MB | `PDF_MEMORY_MB` |
+
+What is enforced where:
+
+| | Windows (this machine) | Linux / macOS |
+|---|---|---|
+| Wall-clock timeout + kill | yes | yes |
+| Memory | Job Object: per-process memory limit | `RLIMIT_AS` (set by the worker on itself) |
+| CPU time | Job Object: user-time limit | `RLIMIT_CPU` |
+| No child processes | Job Object: 1 active process | – |
+| No file writes | – (empty temp working folder, `-B`) | `RLIMIT_FSIZE 0`, `RLIMIT_NOFILE 32` |
+| Killed when the parent closes the job | yes (`KILL_ON_JOB_CLOSE`) | timeout kill |
+
+The limits actually in force are returned with the result and written to the
+upload's audit entry (`pdf_limits`). If a limit can't be set, the timeout
+still applies and the audit entry says so. The Windows limits are exercised by
+`test_pdf_upload.py` (a worker that allocates 800 MB is stopped); the Linux
+`setrlimit` path was written for Linux but not run on this Windows machine.
+
+**Refused, with a message and an `upload_rejected` audit entry:** encrypted
+PDFs, PDFs over `PDF_MAX_PAGES`, PDFs with no text layer ("This PDF has no
+text layer (scanned). OCR isn't supported."), unreadable PDFs, extraction
+timeouts and resource-limit stops. Nothing is stored for a refused upload.
+
+**Cleaning** (`pdf_text/clean.py`) before the NLP stage: Unicode normalised
+(ligatures, smart quotes, zero-width characters, soft hyphens); page numbers
+and headers / footers repeated on most pages removed; URLs, paths, defanged
+hosts and hashes cut across lines rejoined; hyphenated words rejoined (a
+hyphen inside an indicator is kept); wrapped command lines continued;
+whitespace normalised. Defanged forms are kept for the NLP stage to refang.
+
+**Storage:** the original PDF is stored encrypted like any upload; the cleaned
+extracted text is stored encrypted next to it and is what the NLP stage, RAG
+and the model see. Rule Review shows **Extracted from PDF (N pages)** and
+**View extracted text** (`GET /artifacts/{id}/text`, owner only).
+
+**Limitation:** scanned PDFs (images only) are refused: there is no OCR.
+Layout-heavy PDFs (tables, multiple columns) may extract in an odd order;
+check the extracted text. In the evaluation, the same 9 development reports
+laid out as PDFs (80-character lines, headers, footers, page numbers) gave the
+same recall as the .txt versions (88%); 1 of 216 indicators was lost (a long
+wrapped command line).
 
 ---
 
@@ -951,7 +1023,8 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `NLP_SPACY_MODEL` | `en_core_web_sm` | The spaCy model |
 | `GCP_NLP_API_KEY` | – | Optional; used only with `NLP_MODE=spacy+gcp` (sent in a header) |
 | `MAX_UPLOAD_MB` | `5` | Largest accepted upload |
-| `ALLOWED_EXTENSIONS` | `txt,log,json,csv,xml,md` | Accepted upload types (keep the frontend picker in sync) |
+| `ALLOWED_EXTENSIONS` | `txt,log,json,csv,xml,md,pdf` | Accepted upload types (keep the frontend picker in sync) |
+| `PDF_MAX_PAGES` / `PDF_TIMEOUT` / `PDF_MAX_CHARS` / `PDF_MEMORY_MB` | `50` / `20` / `500000` / `512` | PDF extraction limits (see **PDF threat reports**) |
 | `DB_PATH` / `UPLOAD_DIR` | `smartyara.db` / `uploads` | Database file and upload folder (the tests use temporary ones) |
 
 When the backend starts on an older database, it adds the new columns and
@@ -967,6 +1040,7 @@ database, their own test-only secrets, and never call Gemini or Ollama):
 ```powershell
 python test_indicators.py
 python test_phase2d.py
+python test_pdf_upload.py
 python test_phase1.py
 python test_phase2a.py
 python test_phase2b.py
