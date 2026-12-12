@@ -4,7 +4,8 @@
 - Python 3.11, 3.12 or 3.13 (FastAPI 0.162.6+ needs 3.11 or newer; every
   package in `requirements.txt` has Windows wheels for these three versions)
 - Flutter SDK 3.x
-- Google Cloud account (for NLP API + Gemini)
+- A Gemini API key (Google AI Studio). The NLP stage runs locally with spaCy and
+  needs no key
 - Git (optional, useful for cloning the repo)
 
 ---
@@ -51,12 +52,10 @@ lab test was the environment `dataset`:
 2. Click **Create API Key**
 3. Copy the key
 
-### Google Cloud NLP API Key
-1. Go to https://console.cloud.google.com
-2. Create a project (or use an existing one)
-3. Enable **Cloud Natural Language API**
-4. Go to **APIs & Services → Credentials → Create API Key**
-5. Copy the key
+### Google Cloud NLP API Key (optional, not needed)
+The NLP stage runs locally with spaCy (see **NLP stage** below). A Google Cloud
+Natural Language key is only used with `NLP_MODE=spacy+gcp`; leave
+`GCP_NLP_API_KEY` empty otherwise.
 
 ---
 
@@ -73,6 +72,17 @@ Install the Python dependencies:
 ```powershell
 python -m pip install -r requirements.txt
 ```
+
+`requirements.txt` installs spaCy and its small English model
+(`en_core_web_sm`). If the model is missing (e.g. pip skipped the URL), run:
+
+```powershell
+python -m spacy download en_core_web_sm
+```
+
+After this one download the NLP stage works fully offline. Without the model
+the app still works: it falls back to the regex extractor and logs
+`[nlp] spaCy unavailable, using the regex extractor: ...`.
 
 Create the environment file:
 
@@ -94,7 +104,7 @@ Open `backend\.env` and fill in:
   `uploads/` are encrypted (each one is checked before the plain file is removed).
 - `ADMIN_USERNAME` / `ADMIN_PASSWORD`: creates the first admin account on start-up
   (only if no user with that name exists)
-- `GEMINI_API_KEY`, `GCP_NLP_API_KEY`
+- `GEMINI_API_KEY` (`GCP_NLP_API_KEY` is optional, see **NLP stage**)
 
 The server refuses to start, with a message saying what to fix, if
 `SECRET_KEY` is missing, an old default or too short, or if
@@ -243,6 +253,84 @@ resetting it signs out every existing session of that account.
 
 ---
 
+## NLP stage: indicator extraction (Phase 2D)
+
+The first step of every upload turns the report text into indicators. It runs
+**locally**: spaCy (`en_core_web_sm`) on this machine, no API key, no network.
+Code: `backend/nlp/`.
+
+**Pipeline** (`nlp/pipeline.py`):
+
+1. **Security entities** (`nlp/patterns.py`, a spaCy component that runs
+   before the statistical NER so it can't relabel them): IPv4/IPv6, domains,
+   URLs, onion addresses, e-mail addresses, MD5/SHA-1/SHA-256 hashes, file
+   names and paths (Windows, `%VAR%`, Unix), registry keys, mutexes, GUIDs,
+   CVE IDs, ATT&CK technique IDs and command lines. **Defanged** forms are
+   recognised and refanged: `1[.]2[.]3[.]4`, `hxxp://`, `hXXps`, `[.]com`,
+   `(dot)`, `[dot]`, `[:]//`, `[@]`, `(at)`. The registry-key, hash, mutex and
+   file-name patterns are the existing ones (moved / reused, not copied).
+2. **EntityRuler**: Windows API names (token pattern) and a gazetteer of
+   1,041 malware families and 590 threat actors built from local data:
+   MITRE ATT&CK malware and groups (not "tools", which are mostly legitimate
+   utilities), the RAG knowledge base's family names and the Environment 1
+   dataset families (`python -m nlp.build_gazetteer`). A plain English word
+   that is also a family name ("Chaos") counts only with a malware word in the
+   same sentence.
+3. **spaCy NER**: organisations and products (filtered), shown as context.
+4. **Sentence context** (`nlp/context.py`): each indicator is labelled
+   **malicious / benign / unclear** by the cue word nearest to it in its
+   sentence ("C2", "dropped", "beacon", "payload", "persistence",
+   "exfiltrates" … vs "legitimate", "benign", "whitelisted", "signed by
+   Microsoft" …), with negation ("not malicious" → benign, "not legitimate" →
+   malicious). Cue words inside an indicator (`c2-update.top`) don't count.
+
+**Merge** (`nlp/__init__.py`): the result is the spaCy indicators **merged**
+with the regex extractor's (`nlp/regex_extractor.py`). Regex results are
+never dropped (before Phase 2D, any answer from Google replaced them). Every
+indicator records **Found by** (`nlp` / `regex` / `both`), its **context** and
+the cue, and whether it was **defanged** in the report. CVE and ATT&CK IDs are
+shown but not used as rule strings.
+
+**Effect on rules:** the context label is passed to the candidate strings and
+the rule builder. An indicator the report calls legitimate / benign is never
+a **strong** string (capped at medium, with the reason in the string report),
+and the model's prompt marks it "benign context". Nothing else in the tiering
+changed.
+
+**Rule Review** shows the indicators as a table (Type, Value, Found by,
+Context) and the detected family, actor and organisation names.
+
+**`NLP_MODE`** (`backend/.env`):
+
+| Value | What runs |
+|---|---|
+| `spacy` (default) | spaCy pipeline merged with the regex extractor, offline |
+| `regex` | the regex extractor alone (the old behaviour; for evaluation) |
+| `spacy+gcp` | as `spacy`, plus Google Cloud Natural Language entities, **only if** `GCP_NLP_API_KEY` is set. The key is sent in the `x-goog-api-key` header, never in the URL |
+
+If spaCy or its model is missing, the regex extractor is used and the log
+says so; an upload never fails because of the NLP stage.
+
+**Privacy:** in the default mode spaCy runs on this machine and **no report
+text leaves it** for extraction. (Rule generation still sends the
+neutralised artifact excerpt to Gemini when Gemini is configured; the local
+Ollama model keeps everything local.) Google NLP is contacted only in
+`spacy+gcp` mode with a key.
+
+**For the report:** "semantic similarity" in SmartYARA means the RAG
+embeddings: rules in the knowledge base and the uploaded artifact are
+embedded with `nomic-embed-text` (local, through Ollama) and compared by
+cosine similarity to pick example rules (Phase 2B). The NLP stage itself does
+not use embeddings.
+
+**Evaluation (Objective 1):** `python eval/nlp_eval.py [--downstream]`
+compares regex vs spaCy-only vs merged on a hand-annotated gold set
+(`eval/nlp_gold/`: 9 texts, ~216 indicators; annotation policy in its
+README) and, with `--downstream`, the rules Gemini generates from each.
+Tables for Chapter 5: `eval/nlp_eval/out/summary.md`.
+
+---
+
 ## Rule quality: structured output, RAG and ATT&CK (Phase 2B)
 
 **Structured output** (`STRUCTURED_OUTPUT=true`, the default). The model no
@@ -352,7 +440,8 @@ python eval/run_eval.py --artifacts path\to\artifacts --benign path\to\clean_fil
   strings_grounded_ratio, condition_type, n_required, rag_sources, self_match,
   false_positive_hits, detection_hit.
 - Indicators come from the regex extractor by default (deterministic); add
-  `--use-nlp` to use Google NLP as the app does.
+  `--use-nlp` to use the app's NLP stage (`NLP_MODE`, default spaCy merged
+  with regex).
 - A 4th part `tiered` (default) or `basic` picks the Phase 2C or Phase 2B
   builder, e.g. `gemini:structured:rag:basic`. Phase 2C columns: target_family,
   target_type, confidence, fp_risk, n_strong / n_medium / n_weak,
@@ -848,7 +937,10 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `DATASET_TRAIN_MODE` | `clusters` | Dataset evaluation only: one rule per variant cluster of the training samples (`clusters`, beat K=3 in every run of the final comparison) or one rule from all K training samples (`k`). Normal uploads are not affected |
 | `DATASET_TRAIN_K` | `5` (clusters) / `3` (k) | Training samples per family in the dataset split |
 | `TI_ENRICH` | `false` | Show extra ThreatFox IOCs for the target family as "suggested, not in the artifact" (never added to the rule; see `backend/eval/dataset/README.md` for why it is off) |
-| `GCP_NLP_API_KEY` | – | Google NLP; without it indicators come from regex |
+| `NLP_MODE` | `spacy` | `spacy` (local spaCy merged with regex), `regex` (regex only), `spacy+gcp` (+ Google NLP if a key is set); see **NLP stage** |
+| `NLP_MAX_CHARS` | `200000` | spaCy reads at most this much of an artifact; the regex extractor always reads all of it |
+| `NLP_SPACY_MODEL` | `en_core_web_sm` | The spaCy model |
+| `GCP_NLP_API_KEY` | – | Optional; used only with `NLP_MODE=spacy+gcp` (sent in a header) |
 | `MAX_UPLOAD_MB` | `5` | Largest accepted upload |
 | `ALLOWED_EXTENSIONS` | `txt,log,json,csv,xml,md` | Accepted upload types (keep the frontend picker in sync) |
 | `DB_PATH` / `UPLOAD_DIR` | `smartyara.db` / `uploads` | Database file and upload folder (the tests use temporary ones) |
@@ -865,6 +957,7 @@ database, their own test-only secrets, and never call Gemini or Ollama):
 
 ```powershell
 python test_indicators.py
+python test_phase2d.py
 python test_phase1.py
 python test_phase2a.py
 python test_phase2b.py
@@ -914,7 +1007,7 @@ flutter analyze
 | Cannot fetch `http://127.0.0.1:8000/auth/login` | Ensure backend is running on port 8000 |
 | CORS error in Flutter web | Verify backend is live and running at `http://127.0.0.1:8000` |
 | `yara-python` install fails | `pip install yara-python --break-system-packages` |
-| NLP returns no indicators | The app falls back to regex extraction automatically |
+| `[nlp] spaCy unavailable` in the log | Run `python -m spacy download en_core_web_sm`; until then the regex extractor is used |
 | Gemini API errors | The app uses a fallback YARA template |
 
 
