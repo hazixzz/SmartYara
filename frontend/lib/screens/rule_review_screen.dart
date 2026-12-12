@@ -736,57 +736,127 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
     );
   }
 
+  // Extracted indicators as a table: type, value, which extractor found it
+  // (Found by: NLP = the local spaCy pipeline, regex, or both) and its
+  // sentence context (malicious / benign / unclear, with the cue word).
+  // Artifacts uploaded before Phase 2D have no Found by / Context: "-".
+  // Above the table: family / actor / organisation names the NLP stage found.
   Widget _buildIndicators() {
+    final entities = _artifact['nlp_entities'] is Map
+        ? Map<String, dynamic>.from(_artifact['nlp_entities'])
+        : null;
+    List<String> names(String key) => List<Map<String, dynamic>>.from(
+            (entities?[key] as List? ?? []).map((e) => Map<String, dynamic>.from(e)))
+        .map((e) => '${e['name']}')
+        .toList();
+    final families = names('families'), actors = names('actors');
+    final orgs = [...names('organisations'), ...names('products')];
+    const head = TextStyle(color: Colors.white54, fontSize: 11, fontWeight: FontWeight.bold);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('Extracted Indicators',
-            style: TextStyle(
-                color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
+        Row(children: [
+          const Text('Extracted Indicators',
+              style: TextStyle(
+                  color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
+          const SizedBox(width: 10),
+          if (_artifact['nlp_mode'] != null)
+            Text('NLP mode: ${_artifact['nlp_mode']}',
+                style: const TextStyle(color: Colors.white38, fontSize: 11)),
+        ]),
+        if (entities != null) ...[
+          const SizedBox(height: 8),
+          _namesLine('Families', families, Colors.redAccent),
+          _namesLine('Threat actors', actors, Colors.orangeAccent),
+          _namesLine('Organisations / products', orgs, Colors.white60),
+        ],
         const SizedBox(height: 10),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: _indicators.map((ind) {
-            final color = _indicatorColor(ind['type'] ?? '');
-            final value = '${ind['value']}';
-            return Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: color.withValues(alpha: 0.08),
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: color.withValues(alpha: 0.3)),
+        Container(
+          decoration: BoxDecoration(
+            color: Colors.black12,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: Colors.white12),
+          ),
+          child: Table(
+            columnWidths: const {
+              0: FixedColumnWidth(110),
+              1: FlexColumnWidth(),
+              2: FixedColumnWidth(70),
+              3: FixedColumnWidth(150),
+            },
+            defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+            children: [
+              TableRow(
+                decoration: const BoxDecoration(
+                    border: Border(bottom: BorderSide(color: Colors.white12))),
+                children: [
+                  _cell(const Text('Type', style: head)),
+                  _cell(const Text('Value', style: head)),
+                  _cell(const Text('Found by', style: head)),
+                  _cell(const Text('Context', style: head)),
+                ],
               ),
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration:
-                      BoxDecoration(color: color, shape: BoxShape.circle),
-                ),
-                const SizedBox(width: 6),
-                Text('${ind['type']}: ',
-                    style: TextStyle(
-                        color: color,
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold)),
-                Tooltip(
-                  message: value,
-                  child: Text(
-                    value.length > 30 ? '${value.substring(0, 30)}…' : value,
-                    style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 11,
-                        fontFamily: 'monospace'),
-                  ),
-                ),
-              ]),
-            );
-          }).toList(),
+              ..._indicators.map((ind) {
+                final color = _indicatorColor('${ind['type'] ?? ''}');
+                final value = '${ind['value']}';
+                final foundBy = switch (ind['found_by']) {
+                  'nlp' => 'NLP',
+                  'regex' => 'regex',
+                  'both' => 'both',
+                  _ => '-',
+                };
+                final context = ind['context'] as String?;
+                final ctxColor = switch (context) {
+                  'malicious' => Colors.redAccent,
+                  'benign' => _green,
+                  _ => Colors.white38,
+                };
+                return TableRow(children: [
+                  _cell(Text('${ind['type']}',
+                      style: TextStyle(
+                          color: color, fontSize: 11, fontWeight: FontWeight.bold))),
+                  _cell(Tooltip(
+                    message: ind['defanged'] == true
+                        ? '$value\n(written defanged in the report; shown refanged)'
+                        : value,
+                    child: Text(
+                      '${value.length > 70 ? '${value.substring(0, 70)}…' : value}'
+                      '${ind['defanged'] == true ? '  [defanged]' : ''}',
+                      style: const TextStyle(
+                          color: Colors.white70, fontSize: 11, fontFamily: 'monospace'),
+                    ),
+                  )),
+                  _cell(Text(foundBy,
+                      style: const TextStyle(color: Colors.white60, fontSize: 11))),
+                  _cell(Text(
+                      context == null
+                          ? '-'
+                          : '$context${ind['cue'] != null ? ' ("${ind['cue']}")' : ''}',
+                      style: TextStyle(color: ctxColor, fontSize: 11))),
+                ]);
+              }),
+            ],
+          ),
         ),
       ],
     );
   }
+
+  Widget _cell(Widget child) =>
+      Padding(padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5), child: child);
+
+  Widget _namesLine(String label, List<String> names, Color color) => Padding(
+        padding: const EdgeInsets.only(bottom: 3),
+        child: Text.rich(TextSpan(children: [
+          TextSpan(
+              text: '$label: ',
+              style: const TextStyle(color: Colors.white54, fontSize: 12)),
+          TextSpan(
+              text: names.isEmpty ? 'none found' : names.join(', '),
+              style: TextStyle(
+                  color: names.isEmpty ? Colors.white30 : color, fontSize: 12)),
+        ])),
+      );
 
   // The right-hand panel: the automated checklist rows, a justification box
   // for each WARN row, the "I reviewed" tick and Approve / Export. An approved
