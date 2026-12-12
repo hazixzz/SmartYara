@@ -28,7 +28,8 @@ from validation.benign_scan import BENIGN_CACHE_SCHEMA, BenignCorpus
 from validation import environments as envs, kali, lab, sample_scan, static_validation
 from validation import ubuntu_siem
 from log_safety import install as install_log_filter, log_line, mask_values
-from upload_check import REJECT_MESSAGE, detect_binary_type
+from upload_check import NOT_A_PDF_MESSAGE, REJECT_MESSAGE, detect_binary_type, is_pdf
+import pdf_text
 from yara_safe import INCLUDE_MESSAGE, clean_error, has_include, safe_compile
 import sqlite3, os, hashlib, jwt, shutil, httpx, json, re, bcrypt, asyncio, time, uuid
 
@@ -176,7 +177,7 @@ BENIGN = BenignCorpus(BENIGN_DIR, DB_PATH)
 
 # Upload checks (misuse case: uploading a malicious file)
 ALLOWED_EXTENSIONS = [e.strip().lower().lstrip(".") for e in
-                      os.getenv("ALLOWED_EXTENSIONS", "txt,log,json,csv,xml,md").split(",")
+                      os.getenv("ALLOWED_EXTENSIONS", "txt,log,json,csv,xml,md,pdf").split(",")
                       if e.strip()]
 MAX_UPLOAD_MB    = float(os.getenv("MAX_UPLOAD_MB", "5"))
 MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024)
@@ -277,6 +278,11 @@ ARTIFACT_MIGRATIONS = {
     # Phase 2D: the NLP stage
     "nlp_entities":        "TEXT",              # JSON: families, actors, organisations, products
     "nlp_mode":            "TEXT",              # spacy | regex | spacy+gcp (regex = fallback)
+    # PDF reports: the original stays in filepath; the cleaned extracted text
+    # (what NLP / RAG / the model use) is stored encrypted at text_path
+    "source_type":         "TEXT DEFAULT 'text'",  # text | pdf
+    "pdf_pages":           "INTEGER",
+    "text_path":           "TEXT",
 }
 # Phase 2D: which extractor found an indicator, and its sentence context
 INDICATOR_MIGRATIONS = {
@@ -1414,6 +1420,14 @@ async def read_checked_upload(file: UploadFile) -> tuple[bytes, str]:
             raise HTTPException(status_code=413, detail=_too_large_message())
         chunks.append(chunk)
     content = b"".join(chunks)
+    if ext == "pdf":
+        # a .pdf must really be a PDF; its text is extracted later, isolated
+        if is_pdf(content):
+            return content, ext
+        detected = detect_binary_type(content)
+        if detected:                              # e.g. an executable renamed .pdf
+            raise BinaryUpload(detected)
+        raise HTTPException(status_code=400, detail=NOT_A_PDF_MESSAGE)
     detected = detect_binary_type(content)   # by content, whatever the file is called
     if detected:
         raise BinaryUpload(detected)
@@ -1631,16 +1645,23 @@ def latest_validation(conn, rule) -> Optional[dict]:
                                       if k not in ("strings_tp", "strings_fp")}
     return out
 
+def artifact_text(art) -> str:
+    """The text the pipeline uses for an artifact row: the extracted text of
+    a PDF (never the PDF itself), the file's text otherwise."""
+    if not art:
+        return ""
+    path = art["text_path"] if "text_path" in art.keys() and art["text_path"] else art["filepath"]
+    try:
+        return read_artifact_bytes(path).decode("utf-8", "ignore")
+    except (OSError, RuntimeError):
+        return ""
+
 def _rule_context(conn, rule_id: int) -> tuple:
     """(rule row, artifact text) for re-analysing a rule."""
     rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
-    art = conn.execute("SELECT filepath FROM artifacts WHERE id=?",
+    art = conn.execute("SELECT filepath, text_path FROM artifacts WHERE id=?",
                        (rule["artifact_id"],)).fetchone()
-    try:
-        text = read_artifact_bytes(art["filepath"]).decode("utf-8", "ignore") if art else ""
-    except (OSError, RuntimeError):
-        text = ""
-    return rule, text
+    return rule, artifact_text(art)
 
 async def refresh_rule_intel(rule_id: int, ti_mode: str = "network",
                              validate_as: Optional[int] = None, validate: bool = True) -> dict:
@@ -1684,24 +1705,38 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
                               if isinstance(e, BinaryUpload) else {})})
         raise
     filehash = hashlib.sha256(content).hexdigest()   # of the plaintext
+    pdf = None
+    if ext == "pdf":
+        # untrusted: parsed text-only in an isolated, resource-limited child process
+        try:
+            pdf = await asyncio.to_thread(pdf_text.extract, content)
+        except pdf_text.PdfRejected as e:
+            audit_now("upload_rejected", user=user, request=request,
+                      details={"filename": display_name, "reason": e.message,
+                               "pdf_error": e.code, "pdf_limits": e.limits})
+            raise HTTPException(status_code=422, detail=e.message)
     # never build the path from the client's filename
-    filepath = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}.{ext}{ENCRYPTED_SUFFIX}")
-    write_encrypted(filepath, content)
-
-    # Decode text
-    try:
+    stem = uuid.uuid4().hex
+    filepath = os.path.join(UPLOAD_DIR, f"{stem}.{ext}{ENCRYPTED_SUFFIX}")
+    write_encrypted(filepath, content)            # the original, encrypted at rest
+    text_path = None
+    if pdf:
+        # what the NLP stage, RAG and the model see: the cleaned extracted text
+        text = pdf.text
+        text_path = os.path.join(UPLOAD_DIR, f"{stem}.extracted.txt{ENCRYPTED_SUFFIX}")
+        write_encrypted(text_path, text.encode("utf-8"))
+    else:
         text = content.decode("utf-8", errors="ignore")
-    except Exception:
-        text = ""
     # the filename is user-controlled too, so it is checked with the content
     injection_matches = detect_injection(display_name + "\n" + text)
 
     conn = get_db()
     cur = conn.execute(
         "INSERT INTO artifacts (filename, filepath, filehash, user_id, injection_suspected, "
-        "injection_matches) VALUES (?,?,?,?,?,?)",
+        "injection_matches, source_type, pdf_pages, text_path) VALUES (?,?,?,?,?,?,?,?,?)",
         (display_name, filepath, filehash, user["id"], 1 if injection_matches else 0,
-         json.dumps(injection_matches) if injection_matches else None)
+         json.dumps(injection_matches) if injection_matches else None,
+         "pdf" if pdf else "text", pdf.n_pages if pdf else None, text_path)
     )
     artifact_id = cur.lastrowid
     if injection_matches:
@@ -1767,6 +1802,9 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
           details={"filename": display_name, "filehash": filehash, "rule_id": rule_id,
                    "generated_by": generated_by, "is_valid": is_valid,
                    "indicators": len(all_indicators), "nlp_mode": extracted["mode"],
+                   "source_type": "pdf" if pdf else "text",
+                   **({"pdf_pages": pdf.n_pages, "pdf_limits": pdf.limits,
+                       "pdf_truncated": pdf.truncated} if pdf else {}),
                    "nlp_found": {k: sum(1 for i in all_indicators if i.get("found_by") == k)
                                  for k in ("nlp", "regex", "both")},
                    "structured": info.get("structured"),
@@ -1884,7 +1922,7 @@ def get_rule(artifact_id: int, user=Depends(get_current_user)):
     ).fetchall()
     artifact = conn.execute(
         "SELECT id, filename, filehash, uploaded, injection_suspected, injection_matches, "
-        "nlp_entities, nlp_mode "
+        "nlp_entities, nlp_mode, source_type, pdf_pages "
         "FROM artifacts WHERE id=? AND user_id=?", (artifact_id, user["id"])).fetchone()
     validation = latest_validation(conn, rule) if rule else None
     conn.close()
@@ -1907,6 +1945,24 @@ def get_rule(artifact_id: int, user=Depends(get_current_user)):
     return {"rule": rule, "artifact": artifact,
             "indicators": [dict(i, defanged=bool(i["defanged"])) for i in indicators],
             "validation": _validation_response(validation)}
+
+ARTIFACT_TEXT_LIMIT = 600_000   # characters returned by GET /artifacts/{id}/text
+
+@app.get("/artifacts/{artifact_id}/text")
+def get_artifact_text(artifact_id: int, user=Depends(get_current_user)):
+    """The text the pipeline used for an artifact, so the analyst can check
+    it: for a PDF the cleaned extracted text (never the PDF itself). Owner
+    only (404 otherwise, like the rule endpoints)."""
+    conn = get_db()
+    art = conn.execute("SELECT filepath, text_path, source_type, pdf_pages FROM artifacts "
+                       "WHERE id=? AND user_id=?", (artifact_id, user["id"])).fetchone()
+    conn.close()
+    if not art:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    text = artifact_text(art)
+    return {"artifact_id": artifact_id, "source_type": art["source_type"] or "text",
+            "pdf_pages": art["pdf_pages"], "text": text[:ARTIFACT_TEXT_LIMIT],
+            "truncated": len(text) > ARTIFACT_TEXT_LIMIT}
 
 # ── Rule review: edit, versions, approve, export ──────────────────────────────
 # Approval is based on the automated review checklist from static validation

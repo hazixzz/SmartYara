@@ -1,13 +1,18 @@
-"""Content check for uploads: SmartYARA takes text reports, never samples.
+"""Content check for uploads: SmartYARA takes text and PDF reports, never samples.
 
 detect_binary_type() looks at the bytes, so renaming malware.exe to report.txt
-doesn't help. It returns a short type name for the audit log, or None.
+(or report.pdf) doesn't help. It returns a short type name for the audit log,
+or None. A .pdf upload must start with the %PDF- header (is_pdf); its text is
+then extracted in an isolated child process (pdf_text/), never in the app.
 """
 import io, zipfile
 from typing import Optional
 
-REJECT_MESSAGE = ("SmartYARA accepts text reports only (.txt, .log, .json, .csv, .xml, .md). "
+REJECT_MESSAGE = ("Text reports (.txt, .log, .json, .csv, .xml, .md) and PDF reports are accepted. "
                   "Don't upload malware samples or executables.")
+NOT_A_PDF_MESSAGE = ("This file is named .pdf but is not a PDF (no %PDF header). "
+                     + REJECT_MESSAGE)
+PDF_MAGIC = b"%PDF-"
 
 _MAGIC = [
     (b"\x7fELF", "ELF executable"),
@@ -35,6 +40,11 @@ def _is_mz(data: bytes) -> bool:
     head = data[:64]
     return head[:2] in (b"MZ", b"ZM") and any(
         (b < 32 and b not in (9, 10, 13)) for b in head)
+
+def is_pdf(content: bytes) -> bool:
+    """Strict: the %PDF- header at byte 0 (readers accept junk in front of
+    it, which is how polyglot files hide; we don't)."""
+    return content.startswith(PDF_MAGIC)
 
 def detect_binary_type(content: bytes) -> Optional[str]:
     for data in (content, content[:4096].lstrip(_LEADING)):
