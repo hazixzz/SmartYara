@@ -13,7 +13,7 @@ import re
 
 from intel.candidates import _FILE, _HASH, _MUTEX
 from intel.classify import (FILE_EXTENSIONS, classify_string, is_code_name, is_valid_windows_path,
-                            is_version_number)
+                            is_version_number, trim_sentence_punct)
 
 # ── registry keys (moved from main.py) ───────────────────────────────────────
 # full root name or short form (HKLM\ etc.), then the path up to whitespace, a
@@ -108,18 +108,8 @@ API_TOKEN_RE = (r"^(?=[A-Za-z0-9]{6,60}$)(?=(?:[^A-Z]*[A-Z]){2})(?:Nt|Zw|Rtl)?"
                 r"Cert|Bcrypt|BCrypt|Encrypt|Decrypt|Hide|Disable|Ldr|Debug|Show)"
                 r"[A-Z][A-Za-z0-9]*$")
 
-_TRAILING = ".,;:)]}'\"!?>"
-
-def _trim(value: str) -> str:
-    """Strip sentence punctuation; keep a ) ] } or quote that closes a pair."""
-    while value and value[-1] in _TRAILING:
-        if value[-1] in ")]}" and value.count({")": "(", "]": "[", "}": "{"}[value[-1]]) >= \
-                value.count(value[-1]):
-            break
-        if value[-1] in "\"'" and value.count(value[-1]) % 2 == 0:
-            break
-        value = value[:-1]
-    return value
+# sentence punctuation after an indicator (shared with intel/candidates.py)
+_trim = trim_sentence_punct
 
 def _valid_ip(v: str) -> bool:
     try:

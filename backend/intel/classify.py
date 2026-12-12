@@ -64,6 +64,22 @@ NOTE_WORDS = ("your files", "encrypted", "decrypt", "bitcoin", "btc", "ransom", 
               "pay ", "payment", "recover your", "contact us", "do not rename",
               "third-party", "private key", "monero", ".onion")
 
+_TRAILING_PUNCT = ".,;:)]}'\"!?>"
+
+def trim_sentence_punct(value: str) -> str:
+    """Strip sentence punctuation after a value ("Global\\Mutex_1." ->
+    "Global\\Mutex_1"); keep a ) ] } or quote that closes a pair inside the
+    value ("{GUID}", "C:\\Program Files (x86)"). Used by the NLP stage
+    (nlp/patterns.py) and the candidate strings (intel/candidates.py)."""
+    while value and value[-1] in _TRAILING_PUNCT:
+        if value[-1] in ")]}" and value.count({")": "(", "]": "[", "}": "{"}[value[-1]]) >= \
+                value.count(value[-1]):
+            break
+        if value[-1] in "\"'" and value.count(value[-1]) % 2 == 0:
+            break
+        value = value[:-1]
+    return value
+
 _HASH = re.compile(r"^(?:[A-Fa-f0-9]{32}|[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$")
 _GUID = re.compile(r"^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
                    r"[0-9A-Fa-f]{12}\}?$")

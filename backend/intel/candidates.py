@@ -13,7 +13,11 @@ Nothing here is specific to a malware family: only patterns.
 """
 import re
 
-from intel.classify import FILE_EXTENSIONS, classify_string, shorten_user_path
+from intel.classify import (FILE_EXTENSIONS, classify_string, shorten_user_path,
+                            trim_sentence_punct)
+
+# kinds whose text may really end in punctuation (a note sentence, a command)
+KEEP_PUNCTUATION = ("ransom_note_text", "command_line", "generic_text")
 
 _ONION = re.compile(r"\b[a-z2-7]{16,56}\.onion\b", re.I)
 _HASH = re.compile(r"\b(?:[A-Fa-f0-9]{64}|[A-Fa-f0-9]{40}|[A-Fa-f0-9]{32})\b")
@@ -26,7 +30,7 @@ _FILE = re.compile(r"(?<![\w\\/.-])([\w][\w.-]{1,80}\.([A-Za-z0-9]{2,6}))(?![\w-
 # an extension registered for encrypted files: HKCR / Classes\.ext
 _CLASS_EXT = re.compile(r"Classes\\(\.[A-Za-z0-9_-]{3,15})\b", re.I)
 # "extension .xyz", "renamed to *.xyz", "x.docx -> x.docx.xyz"
-_STATED_EXT = re.compile(r"(?:extension|renamed? to \*?)\s+(\.[A-Za-z0-9_-]{3,15})\b|"
+_STATED_EXT = re.compile(r"(?:extension\s+|renamed? to\s+\*?)(\.[A-Za-z0-9_-]{3,15})\b|"
                          r"\.\w{2,5} -> \S+?(\.[A-Za-z0-9_-]{3,15})\b", re.I)
 _QUOTED = re.compile(r"\"([^\"\r\n]{20,200})\"")
 # a registry path as extracted, cut at "(default)" or at the space in
@@ -58,11 +62,15 @@ def extract_candidates(artifact_text: str, indicators: list[dict]) -> list[dict]
     text = artifact_text or ""
     raw: list[tuple[str, str]] = []
     contexts = {}
-    for ind in indicators or []:
-        raw.append((str(ind.get("value", "")), "indicator"))
+    # the NLP stage's values first: when the same indicator is also matched
+    # below (with a trailing period, say), the NLP value is the one kept
+    nlp_first = sorted(indicators or [], key=lambda i: i.get("found_by") not in ("nlp", "both"))
+    for ind in nlp_first:
+        value = str(ind.get("value", ""))
+        raw.append((value, "indicator"))
         if ind.get("context"):
-            contexts.setdefault(str(ind.get("value", "")).strip().strip('"').lower(),
-                                ind["context"])
+            for v in (value, trim_sentence_punct(value.strip())):
+                contexts.setdefault(v.strip().strip('"').lower(), ind["context"])
     # hashes: never rule strings, but threat intel can tie them to a family
     raw += [(m.group(0), "artifact") for m in _HASH.finditer(text)]
     raw += [(m.group(0), "artifact") for m in _ONION.finditer(text)]
@@ -87,6 +95,11 @@ def extract_candidates(artifact_text: str, indicators: list[dict]) -> list[dict]
     for value, source in raw:
         if not value:
             continue
+        # "creates the mutex Global\X_1." -> Global\X_1: sentence punctuation
+        # is never part of a mutex, file, GUID, path or network indicator
+        trimmed = trim_sentence_punct(value.strip())
+        if trimmed and classify_string(trimmed) not in KEEP_PUNCTUATION:
+            value = trimmed
         kind = classify_string(value)
         cleaned, note = _clean(value, kind)
         if cleaned is None:
