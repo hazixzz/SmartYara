@@ -64,6 +64,8 @@ def add(merged: list[dict], nlp_inds: list[dict], *, nlp_name: str = "spacy",
             entry["found_by"] = "both" if "regex" in entry["extractors"] else "nlp"
             if ind.get("context") and ind["context"] != "unclear":
                 entry["context"], entry["cue"] = ind["context"], ind.get("cue")
+            elif entry["context"] == "unclear" and not entry.get("cue"):
+                entry["cue"] = ind.get("cue")       # e.g. "contacts (activity only)"
             entry["defanged"] = entry["defanged"] or bool(ind.get("defanged"))
             continue
         entry = {"type": ind["type"], "value": ind["value"], "found_by": "nlp",

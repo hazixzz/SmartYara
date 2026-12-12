@@ -167,7 +167,7 @@ def analyse(text: str, extra: Optional[list[dict]] = None) -> dict:
                 break
             label, cue = occurrence_label(at, at + len(value))
             labels.append(label)
-            if cue and label != "unclear":
+            if cue:
                 cues.append((label, cue))
             pos = at + len(value)
         context = ctx.combine(labels) if labels else "unclear"

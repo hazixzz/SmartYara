@@ -152,6 +152,47 @@ def test_nearest_cue_and_list_items_dont_leak():
     # a cue inside an indicator doesn't count ("c2" in c2-update.top)
     assert ctx_of("Seen: c2-update.top", "c2-update.top")[0] == "unclear"
 
+def test_benign_appositive_overrides_activity_verb():
+    # the reported bug: "contacts" was the nearest cue and made it malicious
+    text = "It also contacts update.microsoft.com, which is a legitimate Microsoft update server."
+    assert ctx_of(text, "update.microsoft.com") == ("benign", "legitimate")
+
+def test_benign_after_the_indicator():
+    assert ctx_of("Connections to time.windows.com are expected traffic.",
+                  "time.windows.com")[0] == "benign"
+    assert ctx_of("The agent reads teamsync_helper.exe, which is whitelisted by IT.",
+                  "teamsync_helper.exe")[0] == "benign"
+
+def test_benign_before_the_indicator_beats_a_strong_cue_in_the_clause():
+    assert ctx_of("It uses the legitimate msiexec.exe to install the payload.",
+                  "msiexec.exe")[0] == "benign"
+    assert ctx_of("The legitimate explorer.exe is abused by the implant.",
+                  "explorer.exe")[0] == "benign"
+
+def test_negated_descriptors():
+    assert ctx_of("The tool connects to 203.0.113.9, which is not malicious.",
+                  "203.0.113.9") == ("benign", "not malicious")
+    assert ctx_of("helper9.exe is not legitimate.", "helper9.exe")[0] == "malicious"
+
+def test_mixed_sentences_keep_each_indicator_apart():
+    text = ("The malware beacons to evil-sync.top and also contacts update.microsoft.com, "
+            "which is a legitimate update server.")
+    assert ctx_of(text, "evil-sync.top")[0] == "malicious"
+    assert ctx_of(text, "update.microsoft.com")[0] == "benign"
+    text = "The dropper writes zxdrop.exe, while teams_helper.exe is whitelisted."
+    assert ctx_of(text, "zxdrop.exe")[0] == "malicious"
+    assert ctx_of(text, "teams_helper.exe")[0] == "benign"
+    text = "It queries google.com and 8.8.8.8; both are legitimate services."
+    assert ctx_of(text, "google.com")[0] == ctx_of(text, "8.8.8.8")[0] == "benign"
+
+def test_weak_activity_verbs_alone_are_unclear():
+    assert ctx_of("The host connects to 198.51.100.7 on port 443.", "198.51.100.7") == \
+        ("unclear", "connects to (activity only)")
+    assert ctx_of("The sample resolves sync-check-cdn.top at start-up.",
+                  "sync-check-cdn.top")[0] == "unclear"
+    # a weak verb plus a strong cue: the strong cue decides
+    assert ctx_of("The implant connects to 198.51.100.8 for C2.", "198.51.100.8")[0] == "malicious"
+
 # ── merge, modes ─────────────────────────────────────────────────────────────
 SAMPLES = [
     r"Connects to 10.1.2.3 and http://bad.example.com/a. ; drops C:\Temp\x.exe,"
