@@ -22,12 +22,19 @@ indicators ended up in rules.
 Output: eval/nlp_eval/out/summary.md (tables for Chapter 5), results.json,
 details.md (misses / extra finds per public artifact). The private LockBit
 report counts in the totals; its details go to out/private/ (git-ignored).
+
+Held-out check (--heldout): texts annotated by the student in
+eval/nlp_gold/heldout/ (see its README) are scored SEPARATELY from the
+development set above and only as totals: no per-item misses are written,
+so nothing can be tuned on them. Develop and fix on the development set
+only; run --heldout once at the end.
 """
 import argparse, asyncio, json, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BACKEND = os.path.dirname(HERE)
 GOLD_DIR = os.path.join(HERE, "nlp_gold")
+HELDOUT_DIR = os.path.join(GOLD_DIR, "heldout")
 OUT_DIR = os.path.join(HERE, "nlp_eval", "out")
 os.environ["NLP_MODE"] = "spacy"
 sys.path.insert(0, HERE)
@@ -43,13 +50,14 @@ TYPES = ("ip_address", "ipv6", "domain", "url", "onion", "email", "hash", "file"
 CONTEXT_ONLY = ("cve", "attack_technique")
 
 # ── gold ─────────────────────────────────────────────────────────────────────
-def load_gold() -> list[dict]:
+def load_gold(folders=(GOLD_DIR, os.path.join(GOLD_DIR, "private"))) -> list[dict]:
+    """Gold files in `folders` (the development set by default)."""
     out = []
-    for folder in (GOLD_DIR, os.path.join(GOLD_DIR, "private")):
+    for folder in folders:
         if not os.path.isdir(folder):
             continue
         for f in sorted(os.listdir(folder)):
-            if not f.endswith(".json"):
+            if not f.endswith(".json") or f.upper().startswith("TEMPLATE"):
                 continue
             with open(os.path.join(folder, f), encoding="utf-8") as fh:
                 g = json.load(fh)
@@ -222,6 +230,55 @@ async def downstream(golds: list[dict]) -> list[dict]:
     return rows
 
 # ── report ───────────────────────────────────────────────────────────────────
+def context_stats(ctx: list) -> dict:
+    """Over (gold, predicted) context pairs: overall accuracy, and for each
+    label the share of gold items given that label (recall) and how often
+    the label was right when given (precision)."""
+    out = {"n": len(ctx), "accuracy": sum(1 for g, p in ctx if g == p) / len(ctx) if ctx else None}
+    for lbl in ("malicious", "benign", "unclear"):
+        tp = sum(1 for g, p in ctx if g == p == lbl)
+        ng = sum(1 for g, _ in ctx if g == lbl)
+        npred = sum(1 for _, p in ctx if p == lbl)
+        out[lbl] = {"recall": tp / ng if ng else None, "precision": tp / npred if npred else None,
+                    "gold": ng}
+    return out
+
+def totals_of(res: dict, m: str, exclude=()) -> list[int]:
+    return [sum(v[k] for ty, v in res[m]["types"].items() if ty not in exclude) for k in range(3)]
+
+def heldout_section(res: dict, golds: list[dict]) -> list[str]:
+    n = sum(len(g["indicators"]) for g in golds)
+    L = ["", "## Held-out check (annotated independently, never tuned on)", "",
+         f"{len(golds)} text(s), {n} indicators (incl. implied), from `eval/nlp_gold/heldout/`. "
+         "Totals only: no per-item details are written for this set.", "",
+         "| Method | Precision | Recall | F1 | Context accuracy | Malicious labelled | "
+         "Benign labelled | Benign precision | Defanged recovered |",
+         "|---|---|---|---|---|---|---|---|---|"]
+    for m in METHODS:
+        p, r, f = prf(*totals_of(res, m))
+        c = context_stats(res[m]["ctx"])
+        a, b = res[m]["defanged"]
+        L.append(f"| {m} | {pct(p)} | {pct(r)} | {pct(f)} | {pct(c['accuracy'])} | "
+                 f"{pct(c['malicious']['recall'])} | {pct(c['benign']['recall'])} | "
+                 f"{pct(c['benign']['precision'])} | {a} of {b} |")
+    return L
+
+def before_after_section(res: dict, baseline: dict) -> list[str]:
+    L = ["", "### Context labels before / after the Phase 2D follow-up", "",
+         "Before: nearest cue word wins (an activity verb like \"contacts\" counted as "
+         "malicious). After: descriptors that refer to the indicator decide (\", which is a "
+         "legitimate ...\", \"is whitelisted\", \"both are legitimate\"), activity verbs alone "
+         "give \"unclear\", strong cues unchanged. Development set, merged method.", "",
+         "| | Labelled & extracted | Accuracy | Malicious labelled | Benign labelled | "
+         "Benign precision | Malicious precision |", "|---|---|---|---|---|---|---|"]
+    for label, ctx in (("before", baseline["extraction"]["merged"]["ctx"]),
+                       ("after", res["merged"]["ctx"])):
+        c = context_stats([tuple(x) for x in ctx])
+        L.append(f"| {label} | {c['n']} | {pct(c['accuracy'])} | {pct(c['malicious']['recall'])} | "
+                 f"{pct(c['benign']['recall'])} | {pct(c['benign']['precision'])} | "
+                 f"{pct(c['malicious']['precision'])} |")
+    return L
+
 def conclusion(res: dict, down) -> str:
     def f1(m):
         tp, fp, fn = [sum(v[k] for v in res[m]["types"].values()) for k in range(3)]
@@ -258,7 +315,8 @@ def conclusion(res: dict, down) -> str:
                  f"bugs found while inspecting these results were fixed before the final run.")
     return text
 
-def write(res: dict, golds: list[dict], down: list[dict] | None):
+def write(res: dict, golds: list[dict], down: list[dict] | None, *, baseline=None,
+          heldout=None, down_note: str = ""):
     os.makedirs(os.path.join(OUT_DIR, "private"), exist_ok=True)
     n_items = sum(len(g["indicators"]) for g in golds)
     L = ["# NLP stage evaluation (Phase 2D, Objective 1)", "",
@@ -313,8 +371,10 @@ def write(res: dict, golds: list[dict], down: list[dict] | None):
     gold_ctx = [i["context"] for g in golds for i in g["indicators"]
                 if i.get("context") and not i.get("implied")]
     L += ["", f"Gold labels: {gold_ctx.count('malicious')} malicious, "
-          f"{gold_ctx.count('benign')} benign, {gold_ctx.count('unclear')} unclear.", "",
-          "## 4. Defanged IOCs recovered", "", "| Method | Recovered | Of |", "|---|---|---|"]
+          f"{gold_ctx.count('benign')} benign, {gold_ctx.count('unclear')} unclear."]
+    if baseline:
+        L += before_after_section(res, baseline)
+    L += ["", "## 4. Defanged IOCs recovered", "", "| Method | Recovered | Of |", "|---|---|---|"]
     for m in METHODS:
         a, b = res[m]["defanged"]
         L.append(f"| {m} | {a} | {b} |")
@@ -334,7 +394,7 @@ def write(res: dict, golds: list[dict], down: list[dict] | None):
               f"Gemini (`{main.GEMINI_MODEL}`), temperature 0, structured output, RAG "
               f"{'on' if main.RAG_ENABLED else 'off'}, string tiers; one run per artifact and "
               "method. \"Benign in rule\" = gold benign-context indicators used as rule strings "
-              "(\"strong\" = as a strong string).", "",
+              "(\"strong\" = as a strong string)." + (f" {down_note}" if down_note else ""), "",
               "| Method | Rules | Static PASS / WARN / FAIL | Mean strong+medium | Mean strong | "
               "Mean grounded | Benign in rule (strong) | Model failed |",
               "|---|---|---|---|---|---|---|---|"]
@@ -359,6 +419,11 @@ def write(res: dict, golds: list[dict], down: list[dict] | None):
                 cells.append(f"{r['static_status']}, {r['n_strong_medium']}, {r['benign_in_rule']}")
             L.append(f"| {g['name']}{' (private)' if g['private'] else ''} | " + " | ".join(cells) + " |")
     L += ["", "## Which method is most effective", "", conclusion(res, down), ""]
+    if heldout == "empty":
+        L += ["", "## Held-out check (annotated independently, never tuned on)", "",
+              "Not run yet: no annotated texts in `eval/nlp_gold/heldout/` (see its README)."]
+    elif heldout:
+        L += heldout_section(*heldout)
     path = os.path.join(OUT_DIR, "summary.md")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(L) + "\n")
@@ -392,18 +457,35 @@ def main_cli():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--downstream", action="store_true",
                     help="also generate rules with Gemini (network, API cost)")
-    ap.add_argument("--reuse-downstream", action="store_true",
-                    help="re-render with the downstream rows of the last results.json")
+    ap.add_argument("--reuse-downstream", metavar="DATE", nargs="?", const="an earlier run",
+                    help="re-render with the downstream rows of the last results.json "
+                         "(DATE: when they were generated, shown in the summary)")
+    ap.add_argument("--heldout", action="store_true",
+                    help="also score eval/nlp_gold/heldout/ (separately, totals only)")
+    ap.add_argument("--compare-with", metavar="RESULTS_JSON",
+                    help="an older results.json: adds a before/after context table")
     args = ap.parse_args()
     golds = load_gold()
-    print(f"{len(golds)} gold artifacts")
+    print(f"{len(golds)} development gold artifacts")
     res = evaluate_extraction(golds)
+    baseline = None
+    if args.compare_with:
+        with open(args.compare_with, encoding="utf-8") as f:
+            baseline = json.load(f)
+    heldout = None
+    if args.heldout:
+        hg = load_gold((HELDOUT_DIR, os.path.join(HELDOUT_DIR, "private")))
+        print(f"{len(hg)} held-out gold artifacts")
+        heldout = (evaluate_extraction(hg), hg) if hg else "empty"
+    note = ""
     if args.reuse_downstream:
         with open(os.path.join(OUT_DIR, "results.json"), encoding="utf-8") as f:
             down = json.load(f)["downstream"] or None
+        note = (f"Rows from {args.reuse_downstream} (the rules were not generated again; the "
+                "context logic may have changed since).")
     else:
         down = asyncio.run(downstream(golds)) if args.downstream else None
-    path = write(res, golds, down)
+    path = write(res, golds, down, baseline=baseline, heldout=heldout, down_note=note)
     print(open(path, encoding="utf-8").read())
     print(f"written: {path}")
 

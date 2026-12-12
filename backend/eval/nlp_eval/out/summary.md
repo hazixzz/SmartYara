@@ -48,10 +48,19 @@ Over gold indicators with a context label that the method extracted. The regex e
 | Method | Labelled & extracted | Accuracy | Benign: precision | Benign: recall | Malicious: precision | Malicious: recall |
 |---|---|---|---|---|---|---|
 | regex | 66 | 17% | - | 0% | - | 0% |
-| spaCy | 150 | 47% | 100% | 73% | 94% | 38% |
-| merged | 151 | 48% | 100% | 75% | 94% | 38% |
+| spaCy | 150 | 49% | 100% | 100% | 100% | 38% |
+| merged | 151 | 50% | 100% | 100% | 100% | 38% |
 
 Gold labels: 139 malicious, 13 benign, 21 unclear.
+
+### Context labels before / after the Phase 2D follow-up
+
+Before: nearest cue word wins (an activity verb like "contacts" counted as malicious). After: descriptors that refer to the indicator decide (", which is a legitimate ...", "is whitelisted", "both are legitimate"), activity verbs alone give "unclear", strong cues unchanged. Development set, merged method.
+
+| | Labelled & extracted | Accuracy | Malicious labelled | Benign labelled | Benign precision | Malicious precision |
+|---|---|---|---|---|---|---|
+| before | 151 | 48% | 38% | 75% | 100% | 94% |
+| after | 151 | 50% | 38% | 100% | 100% | 100% |
 
 ## 4. Defanged IOCs recovered
 
@@ -85,7 +94,7 @@ Gold labels: 139 malicious, 13 benign, 21 unclear.
 
 ## 7. Downstream: rules generated from regex vs merged indicators
 
-Gemini (`gemini-3.6-flash`), temperature 0, structured output, RAG on, string tiers; one run per artifact and method. "Benign in rule" = gold benign-context indicators used as rule strings ("strong" = as a strong string).
+Gemini (`gemini-3.6-flash`), temperature 0, structured output, RAG on, string tiers; one run per artifact and method. "Benign in rule" = gold benign-context indicators used as rule strings ("strong" = as a strong string). Rows from the run of 2026-12-13 (before this follow-up) (the rules were not generated again; the context logic may have changed since).
 
 | Method | Rules | Static PASS / WARN / FAIL | Mean strong+medium | Mean strong | Mean grounded | Benign in rule (strong) | Model failed |
 |---|---|---|---|---|---|---|---|
@@ -106,5 +115,9 @@ Gemini (`gemini-3.6-flash`), temperature 0, structured output, RAG on, string ti
 
 ## Which method is most effective
 
-The merged pipeline (NLP_MODE=spacy) is the most effective method. The regex extractor alone finds only 34% of the annotated indicators (F1 49%): it has no patterns for hashes, mutexes, GUIDs, e-mail and onion addresses, commands or CVE / ATT&CK IDs, knows ten API names and recovers 0 of 14 defanged IOCs. The spaCy pipeline alone reaches F1 92% (recall 88%) and recovers 14 of 14 defanged IOCs. Merging adds the regex results back (recall 88%, F1 91%): a little precision is lost to the regex extractor's false positives (94% vs 96%), but nothing the old extractor found is ever dropped, which is the safer default. Only the NLP stage labels context: its "benign" label was right 100% of the time and found 75% of the benign mentions it extracted; "malicious" is reliable when given but often missing in structured logs that carry no cue words, so most of those stay "unclear". Downstream, with the same Gemini settings, rules built from the merged indicators had 6.9 strong/medium strings on average vs 5.8 from regex alone, with the same static validation outcomes, and 0 benign-context indicators ended up in rules vs 2 with regex alone. Limits: 9 texts annotated by the developer, one generation per artifact, no held-out set; two extractor bugs found while inspecting these results were fixed before the final run.
+The merged pipeline (NLP_MODE=spacy) is the most effective method. The regex extractor alone finds only 34% of the annotated indicators (F1 49%): it has no patterns for hashes, mutexes, GUIDs, e-mail and onion addresses, commands or CVE / ATT&CK IDs, knows ten API names and recovers 0 of 14 defanged IOCs. The spaCy pipeline alone reaches F1 92% (recall 88%) and recovers 14 of 14 defanged IOCs. Merging adds the regex results back (recall 88%, F1 91%): a little precision is lost to the regex extractor's false positives (94% vs 96%), but nothing the old extractor found is ever dropped, which is the safer default. Only the NLP stage labels context: its "benign" label was right 100% of the time and found 100% of the benign mentions it extracted; "malicious" is reliable when given but often missing in structured logs that carry no cue words, so most of those stay "unclear". Downstream, with the same Gemini settings, rules built from the merged indicators had 6.9 strong/medium strings on average vs 5.8 from regex alone, with the same static validation outcomes, and 0 benign-context indicators ended up in rules vs 2 with regex alone. Limits: 9 texts annotated by the developer, one generation per artifact, no held-out set; two extractor bugs found while inspecting these results were fixed before the final run.
 
+
+## Held-out check (annotated independently, never tuned on)
+
+Not run yet: no annotated texts in `eval/nlp_gold/heldout/` (see its README).

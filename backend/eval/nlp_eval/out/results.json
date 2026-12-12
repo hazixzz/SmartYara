@@ -666,7 +666,7 @@
     ],
     [
      "malicious",
-     "malicious"
+     "unclear"
     ],
     [
      "malicious",
@@ -690,7 +690,7 @@
     ],
     [
      "benign",
-     "malicious"
+     "benign"
     ],
     [
      "benign",
@@ -838,7 +838,7 @@
     ],
     [
      "malicious",
-     "unclear"
+     "malicious"
     ],
     [
      "benign",
@@ -934,11 +934,11 @@
     ],
     [
      "benign",
-     "malicious"
+     "benign"
     ],
     [
      "benign",
-     "malicious"
+     "benign"
     ],
     [
      "malicious",
@@ -1426,7 +1426,7 @@
     ],
     [
      "malicious",
-     "malicious"
+     "unclear"
     ],
     [
      "malicious",
@@ -1450,7 +1450,7 @@
     ],
     [
      "benign",
-     "malicious"
+     "benign"
     ],
     [
      "benign",
@@ -1602,7 +1602,7 @@
     ],
     [
      "malicious",
-     "unclear"
+     "malicious"
     ],
     [
      "benign",
@@ -1698,11 +1698,11 @@
     ],
     [
      "benign",
-     "malicious"
+     "benign"
     ],
     [
      "benign",
-     "malicious"
+     "benign"
     ],
     [
      "malicious",

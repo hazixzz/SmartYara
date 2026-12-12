@@ -44,3 +44,4 @@ siem/out/
 backend/eval/nlp_gold/private/
 backend/eval/nlp_eval/out/private/
 backend/eval/nlp_eval/out/*.log
+backend/eval/nlp_gold/heldout/private/

@@ -1,0 +1,12 @@
+{
+ "artifact": "eval/nlp_gold/heldout/texts/REPLACE_ME.txt",
+ "source": "https://REPLACE_WITH_THE_REPORT_URL",
+ "annotated_by": "student",
+ "families": [],
+ "actors": [],
+ "indicators": [
+  {"type": "domain", "value": "example-only.top", "context": "malicious", "defanged": true},
+  {"type": "file", "value": "example_only.exe", "context": "benign"},
+  {"type": "cve", "value": "CVE-0000-0000"}
+ ]
+}

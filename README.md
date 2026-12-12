@@ -278,11 +278,17 @@ Code: `backend/nlp/`.
    same sentence.
 3. **spaCy NER**: organisations and products (filtered), shown as context.
 4. **Sentence context** (`nlp/context.py`): each indicator is labelled
-   **malicious / benign / unclear** by the cue word nearest to it in its
-   sentence ("C2", "dropped", "beacon", "payload", "persistence",
-   "exfiltrates" … vs "legitimate", "benign", "whitelisted", "signed by
-   Microsoft" …), with negation ("not malicious" → benign, "not legitimate" →
-   malicious). Cue words inside an indicator (`c2-update.top`) don't count.
+   **malicious / benign / unclear**. Descriptors that refer to the indicator
+   decide first: "the legitimate svchost.exe", "update.microsoft.com, which is
+   a legitimate Microsoft update server", "teams_helper.exe is whitelisted",
+   "…; both are legitimate services" (a list shares its descriptor; when
+   they disagree, benign wins). Otherwise the nearest strong cue in the
+   same clause decides ("C2", "beacon", "dropped", "payload", "persistence",
+   "exfiltrates", "ransom" … vs "legitimate", "benign", "signed by
+   Microsoft" …). Activity verbs ("contacts", "connects to", "resolves",
+   "uses", "reads") are weak: alone they give **unclear**. Negation flips a
+   cue ("not malicious" → benign, "not legitimate" → malicious); cue words
+   inside an indicator (`c2-update.top`) don't count.
 
 **Merge** (`nlp/__init__.py`): the result is the spaCy indicators **merged**
 with the regex extractor's (`nlp/regex_extractor.py`). Regex results are
@@ -327,7 +333,10 @@ not use embeddings.
 compares regex vs spaCy-only vs merged on a hand-annotated gold set
 (`eval/nlp_gold/`: 9 texts, ~216 indicators; annotation policy in its
 README) and, with `--downstream`, the rules Gemini generates from each.
-Tables for Chapter 5: `eval/nlp_eval/out/summary.md`.
+Tables for Chapter 5: `eval/nlp_eval/out/summary.md`. For an independent
+check, annotate 3 public report excerpts yourself in
+`eval/nlp_gold/heldout/` (guide in its README) and run with `--heldout`: that
+set is scored separately, totals only, and nothing is tuned on it.
 
 ---
 
