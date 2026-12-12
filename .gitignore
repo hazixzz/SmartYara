@@ -36,3 +36,7 @@ backend/eval/dataset/artifacts/
 backend/eval/dataset/reports/
 backend/eval/dataset/out/
 *.zip
+
+# Phase 3B
+*.db.bak*
+siem/out/

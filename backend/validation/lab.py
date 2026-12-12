@@ -25,7 +25,9 @@ MSG_ROW_UNAVAILABLE = ("Not available on this server — static validation only,
                        "confidence capped at medium")
 
 _lock = threading.Lock()
-_last: dict = {"at": None, "ok": None, "reason": None}     # the last check's result
+# the last check's result, per test environment ("kali-lab" | "ubuntu-siem")
+_last: dict = {"at": None, "ok": None, "reason": None}
+_states: dict = {"kali-lab": _last, "ubuntu-siem": {"at": None, "ok": None, "reason": None}}
 
 def enabled() -> bool:
     return os.getenv("LAB_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
@@ -47,7 +49,7 @@ def category(error: Exception) -> str:
     from validation import kali
     if not isinstance(error, kali.LabError):
         return "unreachable"
-    if not isinstance(error, kali.KaliUnreachable):
+    if not isinstance(error, kali.LabUnreachable):
         return "misconfigured" if isinstance(error, kali.LabSafetyError) \
             or "not configured" in str(error) else "lab error"
     low = str(error).lower()
@@ -56,40 +58,52 @@ def category(error: Exception) -> str:
         return "auth failed"
     return "unreachable"
 
-def remember(ok: bool, reason: Optional[str] = None):
+def remember(ok: bool, reason: Optional[str] = None, env: str = "kali-lab"):
     """Record what a check or a real lab run found out."""
-    _last.update(at=time.monotonic(), ok=ok, reason=None if ok else reason)
+    _states[env].update(at=time.monotonic(), ok=ok, reason=None if ok else reason)
 
 def reset():
-    _last.update(at=None, ok=None, reason=None)
+    for state in _states.values():
+        state.update(at=None, ok=None, reason=None)
 
 def _probe(cfg):
     from validation import kali
     proc = kali.run(cfg, "echo ok", timeout=CHECK_TIMEOUT)
     if proc.stdout.decode("utf-8", "replace").strip() != "ok":
-        raise kali.KaliUnreachable("no answer")
+        raise cfg.unreachable("no answer")
 
-def check(cfg, probe: Optional[Callable] = None) -> tuple[bool, Optional[str]]:
-    """(available, short reason), cached for CACHE_SECONDS."""
+def check(cfg, probe: Optional[Callable] = None, env: str = "kali-lab"
+          ) -> tuple[bool, Optional[str]]:
+    """(available, short reason) of one test environment, cached for
+    CACHE_SECONDS."""
+    state = _states[env]
     with _lock:
-        if _last["at"] is None or time.monotonic() - _last["at"] > CACHE_SECONDS:
+        if state["at"] is None or time.monotonic() - state["at"] > CACHE_SECONDS:
             try:
                 (probe or _probe)(cfg)
-                remember(True)
+                remember(True, env=env)
             except Exception as e:      # any failure just means "not available"
-                remember(False, category(e))
-        return _last["ok"], _last["reason"]
+                remember(False, category(e), env=env)
+        return state["ok"], state["reason"]
 
-def known_unavailable() -> bool:
-    """True when the lab is off, or the last check failed. Never connects."""
-    return not enabled() or _last["ok"] is False
+def known_unavailable(env: str = "kali-lab") -> bool:
+    """True when the lab is off, or the last check of this environment
+    failed. Never connects."""
+    return not enabled() or _states[env]["ok"] is False
 
-def status(user: dict, cfg) -> dict:
-    """The answer of GET /lab/status. Connects only when the lab is enabled
-    and this user may use it."""
+def _one(user: dict, cfg, env: str) -> dict:
     denied = denied_reason(user)
     if denied:
         return {"enabled": enabled(), "available": False, "can_use": False, "reason": denied}
-    ok, why = check(cfg)
+    ok, why = check(cfg, env=env)
     reason = None if ok else (why if user.get("role") == "admin" else "unavailable")
     return {"enabled": True, "available": ok, "can_use": ok, "reason": reason}
+
+def status(user: dict, cfg, siem_cfg=None) -> dict:
+    """The answer of GET /lab/status. The top level is Environment 1: Kali
+    analysis lab (as before); "ubuntu_siem" is Environment 2. Connects only
+    when the lab is enabled and this user may use it."""
+    out = _one(user, cfg, "kali-lab")
+    if siem_cfg is not None:
+        out["ubuntu_siem"] = _one(user, siem_cfg, "ubuntu-siem")
+    return out

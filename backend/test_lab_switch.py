@@ -96,9 +96,12 @@ def new_rule(headers=A):
 
 def status(headers):
     r = client.get("/lab/status", headers=headers)
-    assert r.status_code == 200 and set(r.json()) == {"enabled", "available", "can_use", "reason"}
+    keys = {"enabled", "available", "can_use", "reason"}
+    # top level: Environment 1 (Kali analysis lab); "ubuntu_siem": Environment 2
+    assert r.status_code == 200 and set(r.json()) == keys | {"ubuntu_siem"}
+    assert set(r.json()["ubuntu_siem"]) == keys
     no_lab_details(r.text)
-    return r.json()
+    return {k: v for k, v in r.json().items() if k != "ubuntu_siem"}   # Environment 1
 
 def kali_lab(rid, headers):
     r = client.post(f"/rules/{rid}/validate?environment=kali-lab", headers=headers)

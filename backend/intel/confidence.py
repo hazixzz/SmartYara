@@ -7,7 +7,7 @@
            3B). A rule never tested on real samples can't be high, whatever
            else is true.
   medium - static validation passes (no FAIL), but there is no passing
-           environment test yet
+           environment test yet (or only an inconclusive one)
   low    - otherwise (also when the SIEM test failed or the Kali lab test
            matched clean files)
 

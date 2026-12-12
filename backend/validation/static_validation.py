@@ -18,8 +18,9 @@ checklist. Two rows come from the test environments:
   "Tested in Environment 1: Kali analysis lab"   the latest labelled-dataset
       test of this exact rule text (environment 'kali-lab'), passed in as
       `kali_lab`
-  "Tested in Environment 2: Ubuntu SIEM (Wazuh)" Phase 3B, not run yet; its
-      result (environment 'ubuntu-siem') will be passed in as `siem`
+  "Tested in Environment 2: Ubuntu SIEM (Wazuh)" the latest deploy-and-alert
+      test of this exact rule text (environment 'ubuntu-siem',
+      validation.ubuntu_siem.test_rule), passed in as `siem`
 Both also feed the confidence.
 """
 import re
@@ -406,8 +407,8 @@ def run_static(rule_text: str, *, intel: dict, artifact_text: str = "",
                indicators: Optional[list[dict]] = None, siem: Optional[dict] = None,
                ti_providers: Optional[dict] = None, kali_lab: Optional[dict] = None) -> dict:
     """intel: intel.analyze.analyze_rule() output for this rule text.
-    siem: a later Environment 2 (Ubuntu SIEM) result {"status": "pass"|"fail",
-    ...} or None (Phase 3B).
+    siem: the latest Environment 2 (Ubuntu SIEM) test of this exact rule text
+    {"status": "pass"|"warn"|"fail", "reason", ...} or None.
     kali_lab: the latest Environment 1 (Kali analysis lab) labelled-dataset
     test of this exact rule text (validation.sample_scan.dataset_test) or None."""
     family = (intel.get("target_family") or {}).get("name")
@@ -493,7 +494,7 @@ def run_static(rule_text: str, *, intel: dict, artifact_text: str = "",
                         if (s.get("ti") or {}).get("verdict") == "verified_family"),
         benign_hits=len(hits) if scan.get("available") else None,
         static_ok=not failed, static_problems=failed,
-        siem_passed=None if not siem else siem.get("status") == "pass",
+        siem_passed={"pass": True, "fail": False}.get((siem or {}).get("status")),
         kali_lab_status=(kali_lab or {}).get("status"))
     checks.append(_check("confidence", "Calibrated confidence", "info", reason,
                          {"level": level}))
@@ -528,7 +529,7 @@ CHECKLIST = [
 SIEM_ROW = (ROW_UBUNTU_SIEM, ROW_LABELS[ROW_UBUNTU_SIEM])
 KALI_LAB_ROW = (ROW_KALI_LAB, ROW_LABELS[ROW_KALI_LAB])
 KALI_LAB_NOT_RUN = "not run yet (Test in Kali analysis lab)"
-SIEM_NOT_RUN = "not run yet (Environment 2: Ubuntu SIEM (Wazuh), Phase 3B)"
+SIEM_NOT_RUN = "not run yet (approve the rule, then Deploy to Ubuntu SIEM)"
 
 def kali_lab_row(dataset: Optional[dict]) -> dict:
     """The "Tested in Environment 1: Kali analysis lab" row from a
@@ -577,10 +578,16 @@ def checklist_rows(report: dict, siem: Optional[dict] = None,
                                  for p in parts]})
     rows.append(kali_lab_row(kali_lab))
     if siem:
-        rows.append({"id": SIEM_ROW[0], "label": SIEM_ROW[1],
-                     "status": "pass" if siem.get("status") == "pass" else "fail",
-                     "reason": siem.get("reason") or f"SIEM result: {siem.get('status')}",
-                     "details": []})
+        status = siem.get("status") if siem.get("status") in ("pass", "warn", "fail") else "warn"
+        rows.append({"id": SIEM_ROW[0], "label": SIEM_ROW[1], "status": status,
+                     "reason": (siem.get("reason") or f"SIEM result: {status}")[:600],
+                     "details": [{"status": "info" if f.get("agree") else "fail",
+                                  "check": f"{f.get('kind')} file",
+                                  "reason": ("alert" if f.get("alerted") else "no alert")
+                                  + (f" after {f['latency_s']} s" if f.get("latency_s") else "")
+                                  + f"; direct yara scan: "
+                                  + ("match" if f.get("direct_match") else "no match")}
+                                 for f in siem.get("files") or []]})
     else:
         rows.append({"id": SIEM_ROW[0], "label": SIEM_ROW[1], "status": "warn",
                      "reason": SIEM_NOT_RUN, "details": []})

@@ -6,8 +6,9 @@
                clean-file scan, threat intel, ATT&CK. Not an environment.
   kali-lab     Environment 1: Kali analysis lab (labelled malware dataset,
                validation/kali.py + sample_scan.py; needs LAB_ENABLED=true).
-  ubuntu-siem  Environment 2: Ubuntu SIEM (Wazuh). Reserved for Phase 3B,
-               not run yet.
+  ubuntu-siem  Environment 2: Ubuntu SIEM (Wazuh) (Phase 3B): approved rules
+               are deployed to Wazuh and must fire as SIEM alerts
+               (validation/ubuntu_siem.py; POST /rules/{id}/deploy).
 
 These keys are stored in rule_validations.environment. Databases from before
 the rename hold 'env1' / 'dataset'; init_db() converts them, and canonical()
@@ -25,7 +26,7 @@ NAMES = {
     KALI_LAB: "Environment 1: Kali analysis lab",
     UBUNTU_SIEM: "Environment 2: Ubuntu SIEM (Wazuh)",
 }
-RUNNABLE = (STATIC, KALI_LAB)        # UBUNTU_SIEM: Phase 3B, not run yet
+RUNNABLE = (STATIC, KALI_LAB)        # UBUNTU_SIEM runs through POST /rules/{id}/deploy
 
 # deprecated names (before the rename) -> current key
 DEPRECATED = {"env1": STATIC, "dataset": KALI_LAB}

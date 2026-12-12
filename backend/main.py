@@ -24,6 +24,7 @@ from intel.classify import TI_KINDS, classify_string
 from intel.ti import TI_CACHE_SCHEMA, TIConfig, lookup_strings, providers_status
 from validation.benign_scan import BENIGN_CACHE_SCHEMA, BenignCorpus
 from validation import environments as envs, kali, lab, sample_scan, static_validation
+from validation import ubuntu_siem
 from log_safety import install as install_log_filter, log_line, mask_values
 from upload_check import REJECT_MESSAGE, detect_binary_type
 from yara_safe import INCLUDE_MESSAGE, clean_error, has_include, safe_compile
@@ -145,6 +146,8 @@ MIN_JUSTIFICATION = 10   # characters, for each WARN row at approval
 # VM (validation/kali.py). Only used when LAB_ENABLED=true; LAB_ACCESS says by
 # whom (validation/lab.py). Names of the steps: validation/environments.py
 LAB_CONFIG = kali.LabConfig.from_env()
+# Phase 3B: Environment 2: Ubuntu SIEM (Wazuh) (validation/ubuntu_siem.py), same switch
+SIEM_CONFIG = ubuntu_siem.SiemConfig.from_env()
 DATASET_MIN_RECALL = float(os.getenv("DATASET_MIN_RECALL", "0.7"))
 
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "uploads")
@@ -1563,7 +1566,7 @@ def store_validation(conn, rule_id: int, intel: dict, artifact_text: str,
         rule["rule_text"] or "", intel=intel, artifact_text=artifact_text,
         indicators=_artifact_indicators(conn, rule["artifact_id"]),
         ti_providers=providers_status(TI_CONFIG),
-        kali_lab=latest_kali_lab_test(conn, rule))
+        kali_lab=latest_kali_lab_test(conn, rule), siem=latest_siem_test(conn, rule))
     cur = conn.execute(
         "INSERT INTO rule_validations (rule_id, version, environment, status, report, rule_hash, "
         "created, created_by) VALUES (?,?,?,?,?,?,?,?)",
@@ -1592,6 +1595,25 @@ def latest_kali_lab_test(conn, rule) -> Optional[dict]:
         return None
     return {**envs.normalize_report(json.loads(row["report"])),
             "validation_id": row["id"], "created": row["created"]}
+
+def latest_siem_test(conn, rule) -> Optional[dict]:
+    """The newest Environment 2 (Ubuntu SIEM) test of exactly this rule text."""
+    row = conn.execute("SELECT id, report, created FROM rule_validations WHERE rule_id=? AND "
+                       "environment=? AND rule_hash=? ORDER BY id DESC LIMIT 1",
+                       (rule["id"], envs.UBUNTU_SIEM, rule_hash(rule["rule_text"]))).fetchone()
+    if not row:
+        return None
+    return {**json.loads(row["report"]), "validation_id": row["id"], "created": row["created"]}
+
+def store_siem_test(conn, rule, result: dict, user_id: Optional[int]) -> int:
+    """Save a ubuntu_siem.test_rule() result (environment 'ubuntu-siem'). The
+    caller commits."""
+    cur = conn.execute(
+        "INSERT INTO rule_validations (rule_id, version, environment, status, report, rule_hash, "
+        "created, created_by) VALUES (?,?,?,?,?,?,?,?)",
+        (rule["id"], rule["current_version"], envs.UBUNTU_SIEM, result["status"],
+         json.dumps(result), rule_hash(rule["rule_text"]), utc_now(), user_id))
+    return cur.lastrowid
 
 def store_kali_lab_test(conn, rule, result: dict, user_id: Optional[int]) -> int:
     """Save a sample_scan.dataset_test() result in rule_validations
@@ -1632,6 +1654,16 @@ def latest_validation(conn, rule) -> Optional[dict]:
                             and r["reason"].startswith("not run yet") else r
                             for r in out["checklist"]]
         out["report"]["checklist"] = out["checklist"]
+    siem = latest_siem_test(conn, rule)
+    if not siem and lab.known_unavailable("ubuntu-siem"):
+        out["checklist"] = [dict(r, reason=lab.MSG_ROW_UNAVAILABLE)
+                            if r["id"] == static_validation.SIEM_ROW[0]
+                            and r["reason"].startswith("not run yet") else r
+                            for r in out["checklist"]]
+        out["report"]["checklist"] = out["checklist"]
+    out["ubuntu_siem"] = None if not siem else {
+        k: siem.get(k) for k in ("validation_id", "created", "status", "reason", "main_rule",
+                                 "rule_names", "agreement", "alerts", "latency_s", "files")}
     out["kali_lab"] = None if not ds else {
         k: ds.get(k) for k in ("validation_id", "created", "status", "reason", "family",
                                "dataset_family", "metrics", "confirmed_only", "min_recall",
@@ -1928,7 +1960,7 @@ def _validation_response(v: Optional[dict]) -> Optional[dict]:
             "status": v["status"], "stale": v["stale"], "created": v["created"],
             "created_by": v.get("created_by_name"), "checklist": v["checklist"],
             "checklist_status": v["checklist_status"], "report": v["report"],
-            "kali_lab": v.get("kali_lab")}
+            "kali_lab": v.get("kali_lab"), "ubuntu_siem": v.get("ubuntu_siem")}
 
 def _owned_rule(conn, rule_id: int, user) -> sqlite3.Row:
     """The rule if it belongs to the current user; otherwise 404 (not 403),
@@ -2175,8 +2207,9 @@ def get_rule_validation(rule_id: int, user=Depends(get_current_user)):
 
 @app.get("/lab/status")
 def lab_status(user=Depends(get_current_user)):
-    """Can this user run lab tests right now? Never says where the lab is."""
-    return lab.status(user, LAB_CONFIG)
+    """Can this user run lab tests right now? Top level: Environment 1: Kali
+    analysis lab; "ubuntu_siem": Environment 2. Never says where a lab is."""
+    return lab.status(user, LAB_CONFIG, SIEM_CONFIG.ssh)
 
 def require_lab(user, request: Request, target: tuple, environment: str):
     """403 (audited) unless the lab is enabled and this user may use it. Every
@@ -2204,7 +2237,8 @@ async def validate_rule(rule_id: int, request: Request,
     environment = envs.canonical(environment)
     if environment == envs.UBUNTU_SIEM:
         raise HTTPException(status_code=400,
-                            detail=f"{envs.NAMES[envs.UBUNTU_SIEM]} is not run yet (Phase 3B)")
+                            detail=f"{envs.NAMES[envs.UBUNTU_SIEM]} is not run from here: "
+                                   "approve the rule, then use POST /rules/{id}/deploy")
     if environment not in envs.RUNNABLE:
         raise HTTPException(status_code=400,
                             detail="environment must be static or kali-lab")
@@ -2280,6 +2314,64 @@ async def _validate_in_kali_lab(rule, request: Request, user, family: Optional[s
     await refresh_rule_intel(rule["id"], "cache", validate_as=user["id"])
     conn = get_db()
     fresh = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule["id"],)).fetchone()
+    validation = latest_validation(conn, fresh)
+    conn.close()
+    return _validation_response(validation)
+
+@app.post("/rules/{rule_id}/deploy")
+@limiter.limit(lambda: VALIDATE_RATE_LIMIT, key_func=user_rate_key)
+async def deploy_rule(rule_id: int, request: Request, user=Depends(get_current_user)):
+    """Environment 2: Ubuntu SIEM (Wazuh). Deploy an APPROVED rule to the
+    Wazuh manager, drop harmless test files (a match file built from the
+    rule's strings, a near-miss, a clean control) into the monitored folder,
+    read the alerts back from the Wazuh indexer, cross-check with a direct
+    yara scan, store the result (environment 'ubuntu-siem') and re-run static
+    validation so the checklist row and the confidence use it. Owner or
+    admin; subject to the lab switch; rate limited and audited."""
+    require_lab(user, request, ("rule", rule_id), envs.UBUNTU_SIEM)
+    conn = get_db()
+    rule = _rule_for_owner_or_admin(conn, rule_id, user)
+    conn.close()
+    reject_includes(rule["rule_text"])
+    if rule["status"] != "approved":
+        raise HTTPException(status_code=409, detail="Only approved rules can be deployed")
+    rule_file = ubuntu_siem.rule_file_name(rule_id)
+
+    def work():
+        deployed = ubuntu_siem.deploy(SIEM_CONFIG, [{
+            "file": rule_file, "text": rule["rule_text"], "rule_id": rule_id,
+            "version": rule["current_version"], "source": "SmartYARA API"}])
+        return deployed, ubuntu_siem.test_rule(SIEM_CONFIG, rule["rule_text"], rule_file,
+                                               f"r{rule_id}")
+    try:
+        deployed, result = await asyncio.to_thread(work)
+    except kali.LabError as e:
+        why = lab.category(e)      # generic: the error itself may name the host
+        lab.remember(False, why, env="ubuntu-siem")
+        audit_now("rule_deploy_failed", user=user, request=request, target=("rule", rule_id),
+                  details={"environment": envs.UBUNTU_SIEM, "error": why})
+        raise HTTPException(status_code=503, detail=lab.MSG_UNREACHABLE + (
+            f" (admin: {why})" if user.get("role") == "admin" else ""))
+    except ValueError as e:        # no harmless test file can be built, or compile error
+        audit_now("rule_deploy_failed", user=user, request=request, target=("rule", rule_id),
+                  details={"environment": envs.UBUNTU_SIEM, "error": str(e)[:200]})
+        raise HTTPException(status_code=422, detail=str(e)[:300])
+    lab.remember(True, env="ubuntu-siem")
+    conn = get_db()
+    vid = store_siem_test(conn, rule, result, user["id"])
+    audit(conn, "rule_deploy", user=user, request=request, target=("rule", rule_id),
+          details={"environment": envs.UBUNTU_SIEM, "version": rule["current_version"],
+                   "validation_id": vid, "rule_file": rule_file,
+                   "sha256": deployed["rules"][rule_file]["sha256"],
+                   "status": result["status"], "alerts": result["alerts"],
+                   "files": [{"kind": f["kind"], "alerted": f["alerted"],
+                              "latency_s": f["latency_s"], "alert_ids": f["alert_ids"]}
+                             for f in result["files"]]})
+    conn.commit()
+    conn.close()
+    await refresh_rule_intel(rule_id, "cache", validate_as=user["id"])
+    conn = get_db()
+    fresh = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
     validation = latest_validation(conn, fresh)
     conn.close()
     return _validation_response(validation)

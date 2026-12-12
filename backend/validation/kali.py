@@ -1,4 +1,5 @@
-"""The Kali lab VM, reached over SSH (Phase 3D).
+"""The lab VMs, reached over SSH: Environment 1: Kali analysis lab (Phase 3D),
+and the same SSH layer for Environment 2: Ubuntu SIEM (validation/ubuntu_siem.py).
 
 All malware samples live ONLY inside the Kali VM. This module never copies a
 sample to the laptop: it runs eval/dataset/kali_tool.py on Kali (YARA scans,
@@ -33,8 +34,11 @@ class LabSafetyError(LabError):
 class LabDisabled(LabError):
     """LAB_ENABLED is not true: no connection may be attempted."""
 
-class KaliUnreachable(LabError):
-    """SSH to Kali failed (VM off, network down, key or host key problem)."""
+class LabUnreachable(LabError):
+    """SSH to a lab VM failed (VM off, network down, key or host key problem)."""
+
+class KaliUnreachable(LabUnreachable):
+    """SSH to Kali failed."""
 
 @dataclass
 class LabConfig:
@@ -43,6 +47,9 @@ class LabConfig:
     key: str = ""
     subnet: str = ""
     dataset_dir: str = "/opt/smartyara-dataset"
+    label: str = "Kali lab VM"                     # in error messages
+    settings: str = "KALI_HOST, KALI_USER, KALI_SSH_KEY and LAB_SUBNET"
+    unreachable: type = KaliUnreachable
 
     @classmethod
     def from_env(cls) -> "LabConfig":
@@ -71,10 +78,10 @@ def check_target(host: str, subnet: str) -> None:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        raise LabSafetyError(f"KALI_HOST {host!r} must be an IP address inside LAB_SUBNET "
+        raise LabSafetyError(f"the lab host {host!r} must be an IP address inside LAB_SUBNET "
                              f"(host names are refused)")
     if ip not in net:
-        raise LabSafetyError(f"KALI_HOST {host} is outside LAB_SUBNET {subnet}; refusing")
+        raise LabSafetyError(f"the lab host {host} is outside LAB_SUBNET {subnet}; refusing")
     if net.num_addresses > 65536 or not net.is_private:
         raise LabSafetyError(f"LAB_SUBNET {subnet} must be a small private network")
 
@@ -83,33 +90,36 @@ def _ssh_base(cfg: LabConfig) -> list[str]:
     if not lab.enabled():
         raise LabDisabled("The lab is switched off: set LAB_ENABLED=true in backend/.env")
     if not cfg.configured:
-        raise LabError("The lab is not configured: set KALI_HOST, KALI_USER, KALI_SSH_KEY "
-                       "and LAB_SUBNET in backend/.env")
+        raise LabError(f"The lab is not configured: set {cfg.settings} in backend/.env")
     check_target(cfg.host, cfg.subnet)
     return ["ssh", "-i", cfg.key, "-o", "BatchMode=yes", "-o", f"ConnectTimeout={CONNECT_TIMEOUT}",
             "-o", "ServerAliveInterval=30", f"{cfg.user}@{cfg.host}"]
 
 def run(cfg: LabConfig, command: str, stdin: Optional[bytes] = None,
         timeout: float = 600) -> subprocess.CompletedProcess:
-    """Run a shell command on Kali. KaliUnreachable when SSH itself fails."""
+    """Run a shell command on the lab VM. cfg.unreachable (KaliUnreachable for
+    Kali) when SSH itself fails."""
     args = _ssh_base(cfg) + [command]
     try:
-        proc = subprocess.run(args, input=stdin, capture_output=True, timeout=timeout)
+        # always give the remote command a stdin that ends (b"" = EOF at once),
+        # so nothing on the VM can wait for input forever
+        proc = subprocess.run(args, input=stdin if stdin is not None else b"",
+                              capture_output=True, timeout=timeout)
     except FileNotFoundError:
-        raise KaliUnreachable("the ssh client is not installed on this computer")
+        raise cfg.unreachable("the ssh client is not installed on this computer")
     except subprocess.TimeoutExpired:
-        raise KaliUnreachable(f"the command on Kali took longer than {int(timeout)} s")
+        raise cfg.unreachable(f"the command on the {cfg.label} took longer than {int(timeout)} s")
     if proc.returncode == 255:
         err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise KaliUnreachable(_explain_ssh_error(err[-1] if err else "ssh failed", cfg))
+        raise cfg.unreachable(_explain_ssh_error(err[-1] if err else "ssh failed", cfg))
     return proc
 
 def _explain_ssh_error(line: str, cfg: LabConfig) -> str:
     low = line.lower()
     if "timed out" in low or "no route" in low:
-        hint = "is the Kali VM running and its host-only adapter connected?"
+        hint = "is the VM running and its host-only adapter connected?"
     elif "refused" in low:
-        hint = "is the SSH server running on Kali (sudo systemctl start ssh)?"
+        hint = "is the SSH server running on the VM (sudo systemctl start ssh)?"
     elif "unprotected private key" in low or "bad permissions" in low:
         hint = "the key file's permissions are too open (see eval/dataset/README.md)"
     elif "host key" in low:
@@ -118,7 +128,7 @@ def _explain_ssh_error(line: str, cfg: LabConfig) -> str:
         hint = "the key was not accepted; check KALI_USER and KALI_SSH_KEY"
     else:
         hint = "check the VM and the lab settings"
-    return f"Kali lab VM {cfg.host} is unreachable: {line} ({hint})"
+    return f"{cfg.label} {cfg.host} is unreachable: {line} ({hint})"
 
 def push_tool(cfg: LabConfig) -> None:
     """Copy kali_tool.py to Kali when it changed."""

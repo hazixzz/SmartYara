@@ -193,7 +193,7 @@ def test_environment_query_accepts_the_deprecated_names():
         assert r.status_code == 403, r.text
         assert audits("lab_denied")[-1]["environment"] == "kali-lab"
     r = client.post(f"/rules/{rid}/validate?environment=ubuntu-siem", headers=A)
-    assert r.status_code == 400 and "not run yet" in r.json()["detail"]
+    assert r.status_code == 400 and "not run from here" in r.json()["detail"]   # Phase 3B: deploy
     r = client.post(f"/rules/{rid}/validate?environment=wazuh", headers=A)
     assert r.status_code == 400 and "static or kali-lab" in r.json()["detail"]
 
