@@ -364,11 +364,13 @@ def _attack_mapping(intel: dict) -> dict:
     if any(not t.get("evidence") for t in detected):
         return _check("attack_mapping", "MITRE mapping backed by evidence", "fail",
                       "a detected technique has no evidence string", details)
-    unvalidated = [t["id"] for t in detected if not t.get("validated", False)]
+    # without ATT&CK data the evidence-backed techniques are kept, unverified
+    unvalidated = [t["id"] for t in detected + [o for o in observed if o.get("evidence")]
+                   if not t.get("validated", False)]
     if unvalidated:
         return _check("attack_mapping", "MITRE mapping backed by evidence", "warn",
-                      f"not checked against ATT&CK data: {', '.join(unvalidated)} "
-                      f"(run intel/update_attack.py)", details)
+                      f"ATT&CK data not installed: {', '.join(dict.fromkeys(unvalidated))} kept "
+                      f"but unverified; install it with: python intel/update_attack.py", details)
     if not detected:
         # meta.mitre_attack stays detected-only (empty here); the mapping is
         # still backed by evidence when the artifact shows behaviours

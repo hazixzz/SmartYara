@@ -1090,6 +1090,7 @@ flutter analyze
 | Cannot fetch `http://127.0.0.1:8000/auth/login` | Ensure backend is running on port 8000 |
 | CORS error in Flutter web | Verify backend is live and running at `http://127.0.0.1:8000` |
 | `yara-python` install fails | `pip install yara-python --break-system-packages` |
+| `[attack] ATT&CK data not installed` / checklist WARN "ATT&CK data not installed" | Run `python intel/update_attack.py` from `backend/` (needs internet once). Until then evidence-backed techniques are kept, marked unverified; nothing is dropped |
 | `[nlp] spaCy unavailable` in the log | Run `python -m spacy download en_core_web_sm`; until then the regex extractor is used |
 | Gemini API errors | The app uses a fallback YARA template |
 

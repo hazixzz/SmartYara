@@ -67,15 +67,35 @@ def build_index(bundle: dict) -> dict:
 
 _index_cache: dict[str, dict] = {}
 
+INSTALL_COMMAND = "python intel/update_attack.py"
+UNVERIFIED = "unverified (ATT&CK data not installed)"
+MISSING_NOTE = (f"ATT&CK data not installed: technique IDs kept {UNVERIFIED.split(' ')[0]}, "
+                f"not checked (install it with: {INSTALL_COMMAND})")
+_missing_logged = [False]
+
 def load_index(path: str = INDEX_PATH) -> Optional[dict]:
-    """The index, or None if update_attack.py hasn't been run yet."""
+    """The index, or None if update_attack.py hasn't been run yet (or the
+    file can't be read: a half-finished download counts as not installed)."""
     if path in _index_cache:
         return _index_cache[path]
     if not os.path.exists(path):
         return None
-    with open(path, encoding="utf-8") as f:
-        _index_cache[path] = json.load(f)
+    try:
+        with open(path, encoding="utf-8") as f:
+            _index_cache[path] = json.load(f)
+    except (OSError, ValueError):
+        return None
     return _index_cache[path]
+
+def data_installed(index: Optional[dict]) -> bool:
+    """Real ATT&CK data: an index with techniques. Missing, unreadable or
+    empty data is "not installed": IDs are then kept, never dropped."""
+    return bool(index) and bool(index.get("techniques"))
+
+def _log_missing_once():
+    if not _missing_logged[0]:
+        _missing_logged[0] = True
+        print(f"[attack] {MISSING_NOTE}", flush=True)
 
 # ── Mapping from evidence ────────────────────────────────────────────────────
 _attack_map = None
@@ -118,12 +138,17 @@ def map_techniques(strings: list[dict]) -> list[dict]:
 
 def validate(techniques: list[dict], index: Optional[dict]) -> tuple[list[dict], list[str]]:
     """Keep only current ATT&CK techniques; use the official name and tactics.
-    Without an index everything is kept but marked unvalidated."""
+    Without ATT&CK data (missing, unreadable or empty index) every
+    evidence-backed technique is KEPT, marked validated=False and
+    verification="unverified (ATT&CK data not installed)"; IDs are dropped
+    only when the data is present and the ID is unknown, revoked or
+    deprecated."""
     notes, kept = [], []
-    if index is None:
-        notes.append("ATT&CK data not downloaded (run intel/update_attack.py); "
-                     "technique IDs not validated")
-        return [dict(t, tactics=[], validated=False) for t in techniques], notes
+    if not data_installed(index):
+        _log_missing_once()
+        notes.append(MISSING_NOTE)
+        return [dict(t, tactics=[], validated=False, verification=UNVERIFIED)
+                for t in techniques], notes
     for t in techniques:
         entry = index["techniques"].get(t["id"])
         if not entry:
@@ -134,7 +159,8 @@ def validate(techniques: list[dict], index: Optional[dict]) -> tuple[list[dict],
                          f"in ATT&CK")
             continue
         kept.append(dict(t, name=entry["name"], tactics=entry["tactics"], url=entry.get("url"),
-                         validated=True))
+                         validated=True,
+                         verification=f"ATT&CK {index.get('attack_version') or ''}".strip()))
     return kept, notes
 
 def find_software(index: Optional[dict], family: Optional[str]) -> Optional[dict]:
