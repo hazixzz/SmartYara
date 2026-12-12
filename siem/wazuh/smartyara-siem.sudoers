@@ -1,0 +1,5 @@
+# /etc/sudoers.d/smartyara-siem (root:root 0440)
+# SmartYARA - Environment 2: Ubuntu SIEM (Wazuh). haziq may run ONLY these
+# exact subcommands of the root helper without a password. No other command,
+# no other arguments, no NOPASSWD: ALL.
+haziq ALL=(root) NOPASSWD: /usr/local/sbin/smartyara-siem status, /usr/local/sbin/smartyara-siem show-config, /usr/local/sbin/smartyara-siem install-config, /usr/local/sbin/smartyara-siem undo-config, /usr/local/sbin/smartyara-siem sync-rules, /usr/local/sbin/smartyara-siem restart, /usr/local/sbin/smartyara-siem test-config, /usr/local/sbin/smartyara-siem logs, /usr/local/sbin/smartyara-siem root-ca

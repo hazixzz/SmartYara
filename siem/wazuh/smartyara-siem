@@ -1,0 +1,172 @@
+#!/bin/bash
+# SmartYARA - Environment 2: Ubuntu SIEM (Wazuh) - root helper.
+#
+# Installed once by the VM's owner as /usr/local/sbin/smartyara-siem
+# (root:root 0755). /etc/sudoers.d/smartyara-siem lets the user haziq run ONLY
+# the subcommands below, without a password; nothing else gains sudo.
+#
+# It reads files ONLY from the fixed staging folder $STAGE (written by
+# siem/wazuh/apply.py and siem/deploy_rules.py over SSH), checks them, and
+# writes ONLY the Wazuh/YARA paths listed here. It never executes a staged
+# file itself (yara.sh is run by Wazuh's active response after install).
+set -euo pipefail
+umask 027
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+STAGE=/home/haziq/smartyara-stage
+OSSEC=/var/ossec
+YARA_DIR=$OSSEC/etc/yara
+RULES_DIR=$YARA_DIR/rules/smartyara
+TEST_DIR=/var/yara-test
+TEST_OWNER=haziq
+BACKUP=$OSSEC/etc/smartyara-backup
+AR=$OSSEC/active-response/bin/yara.sh
+CONF=$OSSEC/etc/ossec.conf
+DEC=$OSSEC/etc/decoders/local_decoder.xml
+RUL=$OSSEC/etc/rules/local_rules.xml
+INSTALL_TAR=/home/haziq/wazuh-install-files.tar
+MAX_RULE_BYTES=102400
+
+die() { echo "smartyara-siem: $*" >&2; exit 1; }
+
+# a staged file must be a regular file, not a symlink
+regular() { [ -f "$1" ] && [ ! -L "$1" ] || die "$1 is missing or not a regular file"; }
+
+# YARA include directives read other files (as root here): always refused
+has_include() { grep -Eq '(^|[[:space:];}])include[[:space:]]*"' "$1"; }
+
+# replace $2 with the content of $1, keeping $2's owner and mode (atomic mv)
+replace_keep_owner() {
+    local src=$1 dst=$2 tmp
+    tmp=$(mktemp "$dst.XXXXXX")
+    cat "$src" > "$tmp"
+    chown --reference="$dst" "$tmp"
+    chmod --reference="$dst" "$tmp"
+    mv -f "$tmp" "$dst"
+}
+
+backup_originals() {
+    install -d -o root -g wazuh -m 0750 "$BACKUP"
+    local pair dst name
+    for pair in "$CONF:ossec.conf" "$DEC:local_decoder.xml" "$RUL:local_rules.xml"; do
+        dst=${pair%%:*}; name=${pair##*:}
+        [ -e "$BACKUP/$name.orig" ] || cp -p "$dst" "$BACKUP/$name.orig"
+    done
+}
+
+restore_originals() {
+    local pair dst name
+    for pair in "$CONF:ossec.conf" "$DEC:local_decoder.xml" "$RUL:local_rules.xml"; do
+        dst=${pair%%:*}; name=${pair##*:}
+        [ -e "$BACKUP/$name.orig" ] && replace_keep_owner "$BACKUP/$name.orig" "$dst"
+    done
+    return 0
+}
+
+test_config() { "$OSSEC/bin/wazuh-analysisd" -t; }
+
+# "sha256  file" for each deployed rule (nothing when there is none; sha256sum
+# without file names would read stdin)
+list_rules() {
+    local files=()
+    [ -d "$RULES_DIR" ] || return 0
+    shopt -s nullglob
+    files=("$RULES_DIR"/*.yar)
+    shopt -u nullglob
+    [ ${#files[@]} -eq 0 ] || (cd "$RULES_DIR" && sha256sum -- "${files[@]##*/}")
+}
+
+cmd=${1:-}
+case "$cmd" in
+status)
+    for s in wazuh-manager wazuh-indexer wazuh-dashboard filebeat; do
+        printf '%s: %s\n' "$s" "$(systemctl is-active "$s" || true)"
+    done
+    printf 'active response yara.sh: %s\n' "$([ -x "$AR" ] && echo installed || echo missing)"
+    printf 'ossec.conf SmartYARA blocks: %s\n' "$(grep -c 'SMARTYARA' "$CONF" || true)"
+    printf 'test folder: %s\n' "$([ -d "$TEST_DIR" ] && echo "$TEST_DIR" || echo missing)"
+    printf 'rules:\n'
+    list_rules
+    ;;
+show-config)
+    for f in "$CONF" "$DEC" "$RUL"; do
+        echo "=====SMARTYARA-FILE $f"
+        cat "$f"
+    done
+    echo "=====SMARTYARA-END"
+    ;;
+install-config)
+    for f in yara.sh local_decoder.xml local_rules.xml ossec.conf; do regular "$STAGE/config/$f"; done
+    backup_originals
+    install -o root -g wazuh -m 0750 "$STAGE/config/yara.sh" "$AR"
+    replace_keep_owner "$STAGE/config/local_decoder.xml" "$DEC"
+    replace_keep_owner "$STAGE/config/local_rules.xml" "$RUL"
+    replace_keep_owner "$STAGE/config/ossec.conf" "$CONF"
+    install -d -o root -g wazuh -m 0750 "$YARA_DIR" "$YARA_DIR/rules" "$RULES_DIR"
+    install -d -o "$TEST_OWNER" -g "$TEST_OWNER" -m 0750 "$TEST_DIR"
+    if ! test_config; then
+        restore_originals
+        rm -f "$AR"
+        die "the new configuration failed wazuh-analysisd -t; the original files are back"
+    fi
+    echo "installed"
+    ;;
+undo-config)
+    restore_originals
+    rm -f "$AR"
+    rm -rf "$RULES_DIR" "$TEST_DIR"
+    test_config
+    echo "restored the original configuration (restart to apply)"
+    ;;
+sync-rules)
+    # make $RULES_DIR hold exactly the .yar files in $STAGE/rules
+    [ -d "$STAGE/rules" ] && [ ! -L "$STAGE/rules" ] || die "$STAGE/rules is missing"
+    [ -d "$RULES_DIR" ] || die "run install-config first"
+    work=$(mktemp -d "$RULES_DIR/.sync.XXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    shopt -s nullglob
+    keep=()
+    for f in "$STAGE/rules"/*; do
+        b=$(basename -- "$f")
+        [[ "$b" =~ ^[A-Za-z0-9_.-]{1,120}\.yar$ ]] || die "bad rule file name: $b"
+        [ ! -L "$f" ] || die "$b is a symlink"
+        cp --no-dereference -- "$f" "$work/$b"          # check the copy, not the original
+        [ -f "$work/$b" ] && [ ! -L "$work/$b" ] || die "$b is not a regular file"
+        [ "$(stat -c %s "$work/$b")" -le "$MAX_RULE_BYTES" ] || die "$b is too large"
+        if has_include "$work/$b"; then die "$b has an include directive; refused"; fi
+        yara -w "$work/$b" /dev/null > /dev/null 2> "$work/.err" \
+            || die "$b does not compile: $(head -c 300 "$work/.err")"
+        keep+=("$b")
+    done
+    for b in "${keep[@]}"; do
+        chown root:wazuh "$work/$b"; chmod 0640 "$work/$b"
+        mv -f "$work/$b" "$RULES_DIR/$b"
+    done
+    for f in "$RULES_DIR"/*.yar; do
+        b=$(basename -- "$f")
+        printf '%s\n' "${keep[@]}" | grep -qxF -- "$b" || rm -f -- "$f"
+    done
+    list_rules
+    ;;
+restart)
+    systemctl restart wazuh-manager
+    systemctl is-active wazuh-manager
+    ;;
+test-config)
+    test_config
+    ;;
+logs)
+    echo "=== active-responses.log (last 60 lines)"
+    tail -n 60 "$OSSEC/logs/active-responses.log" 2>/dev/null || true
+    echo "=== ossec.log (yara / syscheck / errors, last 40)"
+    tail -n 2000 "$OSSEC/logs/ossec.log" | grep -iE 'yara|syscheck|active-response|error|critical' \
+        | tail -n 40 || true
+    ;;
+root-ca)
+    # the indexer's root certificate (public), to verify its TLS certificate
+    tar -xOf "$INSTALL_TAR" wazuh-install-files/root-ca.pem
+    ;;
+*)
+    die "usage: smartyara-siem status|show-config|install-config|undo-config|sync-rules|restart|test-config|logs|root-ca"
+    ;;
+esac

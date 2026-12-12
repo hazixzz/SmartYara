@@ -1,0 +1,14 @@
+<!-- SMARTYARA BEGIN: YARA active response decoders (siem/wazuh/apply.py) -->
+<!-- From Wazuh's PoC "Detecting malware using YARA integration"; the
+     SmartYARA log line also carries the file's SHA-256:
+     wazuh-yara: INFO - Scan result: <yara rule> <file> sha256=<hash> -->
+<decoder name="yara_decoder">
+  <prematch>wazuh-yara: </prematch>
+</decoder>
+
+<decoder name="yara_decoder1">
+  <parent>yara_decoder</parent>
+  <regex>wazuh-yara: (\S+) - Scan result: (\S+) (\S+) sha256=(\w+)</regex>
+  <order>log_type, yara_rule, yara_scanned_file, yara_sha256</order>
+</decoder>
+<!-- SMARTYARA END -->

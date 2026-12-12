@@ -1,0 +1,36 @@
+<!-- SMARTYARA BEGIN: FIM + YARA rules (siem/wazuh/apply.py) -->
+<!-- From Wazuh's PoC "Detecting malware using YARA integration", with the
+     monitored folder /var/yara-test/ -->
+<group name="syscheck,smartyara,">
+  <rule id="100300" level="7">
+    <if_sid>550</if_sid>
+    <field name="file">/var/yara-test/</field>
+    <description>SmartYARA: file modified in /var/yara-test/</description>
+  </rule>
+
+  <rule id="100301" level="7">
+    <if_sid>554</if_sid>
+    <field name="file">/var/yara-test/</field>
+    <description>SmartYARA: file added to /var/yara-test/</description>
+  </rule>
+</group>
+
+<group name="yara,smartyara,">
+  <rule id="108000" level="0">
+    <decoded_as>yara_decoder</decoded_as>
+    <description>YARA grouping rule</description>
+  </rule>
+
+  <rule id="108001" level="12">
+    <if_sid>108000</if_sid>
+    <match>wazuh-yara: INFO - Scan result: </match>
+    <description>YARA rule $(yara_rule) matched $(yara_scanned_file) (sha256 $(yara_sha256))</description>
+  </rule>
+
+  <rule id="108002" level="5">
+    <if_sid>108000</if_sid>
+    <match>wazuh-yara: ERROR - </match>
+    <description>YARA active response error</description>
+  </rule>
+</group>
+<!-- SMARTYARA END -->

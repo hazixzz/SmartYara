@@ -1,0 +1,155 @@
+"""Apply the SmartYARA Wazuh + YARA configuration to Environment 2: Ubuntu
+SIEM (Wazuh), over SSH. Run from the repository root:
+
+  python siem/wazuh/apply.py --dry-run     # show the changes, change nothing
+  python siem/wazuh/apply.py               # install, restart, verify
+  python siem/wazuh/apply.py --verify      # only verify
+  python siem/wazuh/apply.py --undo        # restore the original files
+
+Follows Wazuh's proof of concept "Detecting malware using YARA integration"
+(Linux endpoint): https://documentation.wazuh.com/current/proof-of-concept-guide/
+detect-malware-yara-integration.html. What it installs (see siem/SETUP.md):
+  - /var/ossec/active-response/bin/yara.sh             (siem/wazuh/yara.sh)
+  - local_decoder.xml / local_rules.xml blocks          (siem/wazuh/*.xml)
+  - ossec.conf: FIM realtime on /var/yara-test, the yara_linux <command> and
+    its <active-response> on rules 100300/100301
+All root work goes through the helper /usr/local/sbin/smartyara-siem (sudoers:
+fixed subcommands only). Blocks sit between SMARTYARA BEGIN/END markers, so
+running it again replaces them instead of adding copies.
+"""
+import argparse, difflib, os, re, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "backend"))
+from dotenv import load_dotenv   # noqa: E402
+load_dotenv(os.path.join(ROOT, "backend", ".env"))
+from validation import kali, ubuntu_siem as us   # noqa: E402
+
+BEGIN, END = "<!-- SMARTYARA BEGIN", "<!-- SMARTYARA END -->"
+SYSCHECK_BLOCK = """    <!-- SMARTYARA BEGIN: folder watched for YARA tests (Environment 2) -->
+    <directories realtime="yes" check_all="yes">/var/yara-test</directories>
+    <!-- SMARTYARA END -->
+"""
+AR_BLOCK = """  <!-- SMARTYARA BEGIN: YARA active response (Wazuh YARA integration PoC) -->
+  <command>
+    <name>yara_linux</name>
+    <executable>yara.sh</executable>
+    <timeout_allowed>no</timeout_allowed>
+  </command>
+
+  <active-response>
+    <disabled>no</disabled>
+    <command>yara_linux</command>
+    <location>local</location>
+    <rules_id>100300,100301</rules_id>
+  </active-response>
+{localfile}  <!-- SMARTYARA END -->
+"""
+AR_LOG_LOCALFILE = """
+  <localfile>
+    <log_format>syslog</log_format>
+    <location>/var/ossec/logs/active-responses.log</location>
+  </localfile>
+"""
+
+def strip_blocks(text: str) -> str:
+    """Remove every SMARTYARA BEGIN..END block (with its lines)."""
+    return re.sub(r"[ \t]*<!-- SMARTYARA BEGIN.*?<!-- SMARTYARA END -->[ \t]*\n?", "", text,
+                  flags=re.S)
+
+def new_ossec_conf(conf: str) -> str:
+    conf = strip_blocks(conf)
+    m = re.search(r"<syscheck>.*?(\n[ \t]*</syscheck>)", conf, re.S)
+    if not m:
+        raise SystemExit("ossec.conf has no <syscheck> section; refusing to guess")
+    at = m.start(1) + 1
+    conf = conf[:at] + SYSCHECK_BLOCK + conf[at:]
+    has_ar_log = re.search(r"<location>\s*/var/ossec/logs/active-responses\.log\s*</location>",
+                           conf) is not None
+    block = AR_BLOCK.format(localfile="" if has_ar_log else AR_LOG_LOCALFILE)
+    end = conf.find("</ossec_config>")
+    if end < 0:
+        raise SystemExit("ossec.conf has no </ossec_config>")
+    return conf[:end] + block + conf[end:]
+
+def merged(current: str, snippet: str) -> str:
+    base = strip_blocks(current).rstrip("\n")
+    return base + "\n\n" + snippet.strip("\n") + "\n"
+
+def read_local(name: str) -> str:
+    with open(os.path.join(HERE, name), encoding="utf-8") as f:
+        return f.read().replace("\r\n", "\n")
+
+def show_config(cfg) -> dict:
+    out = us.helper(cfg, "show-config")
+    files, cur = {}, None
+    for line in out.splitlines(keepends=True):
+        if line.startswith("=====SMARTYARA-FILE "):
+            cur = line.split(" ", 1)[1].strip()
+            files[cur] = ""
+        elif line.startswith("=====SMARTYARA-END"):
+            cur = None
+        elif cur:
+            files[cur] += line
+    return files
+
+def diff(name, old, new) -> str:
+    return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                        f"{name} (now)", f"{name} (SmartYARA)"))
+
+def verify(cfg) -> bool:
+    print(us.helper(cfg, "status"))
+    print(us.helper(cfg, "test-config").strip() or "wazuh-analysisd -t: ok")
+    logs = us.helper(cfg, "logs")
+    realtime = "/var/yara-test" in logs or "Real-time" in logs
+    print("FIM / active response log lines:\n" + logs[-2500:])
+    print("realtime FIM on /var/yara-test reported in ossec.log:", realtime)
+    return True
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--undo", action="store_true")
+    ap.add_argument("--verify", action="store_true")
+    args = ap.parse_args(argv)
+    cfg = us.SiemConfig.from_env()
+    kali.check_target(cfg.host, cfg.subnet)
+    if args.verify:
+        verify(cfg)
+        return
+    if args.undo:
+        if args.dry_run:
+            print("would run: smartyara-siem undo-config, then restart wazuh-manager")
+            return
+        print(us.helper(cfg, "undo-config"))
+        print("restart:", us.helper(cfg, "restart", timeout=300).strip())
+        return
+    current = show_config(cfg)
+    conf_path = "/var/ossec/etc/ossec.conf"
+    dec_path = "/var/ossec/etc/decoders/local_decoder.xml"
+    rul_path = "/var/ossec/etc/rules/local_rules.xml"
+    new = {conf_path: new_ossec_conf(current[conf_path]),
+           dec_path: merged(current[dec_path], read_local("local_decoder.xml")),
+           rul_path: merged(current[rul_path], read_local("local_rules.xml"))}
+    for path in new:
+        d = diff(path, current[path], new[path])
+        print(d or f"{path}: no change")
+    print("+ /var/ossec/active-response/bin/yara.sh (root:wazuh 0750) from siem/wazuh/yara.sh")
+    print("+ folders /var/ossec/etc/yara/rules/smartyara (root:wazuh 0750), /var/yara-test")
+    if args.dry_run:
+        print("\n--dry-run: nothing was changed")
+        return
+    stage = f"{cfg.stage}/config"
+    us.put_file(cfg, f"{stage}/yara.sh", read_local("yara.sh").encode())
+    us.put_file(cfg, f"{stage}/local_decoder.xml", new[dec_path].encode())
+    us.put_file(cfg, f"{stage}/local_rules.xml", new[rul_path].encode())
+    us.put_file(cfg, f"{stage}/ossec.conf", new[conf_path].encode())
+    print(us.helper(cfg, "install-config", timeout=300).strip())
+    print("restart:", us.helper(cfg, "restart", timeout=300).strip())
+    time.sleep(15)
+    verify(cfg)
+
+if __name__ == "__main__":
+    main()
