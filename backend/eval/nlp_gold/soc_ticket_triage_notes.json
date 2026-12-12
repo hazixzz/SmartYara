@@ -1,0 +1,25 @@
+{
+ "artifact": "eval/nlp_gold/artifacts/soc_ticket_triage_notes.txt",
+ "families": [],
+ "actors": [],
+ "indicators": [
+  {"type": "file", "value": "msedgeupdate_svc.exe", "context": "malicious"},
+  {"type": "file_path", "value": "C:\\ProgramData\\MsEdgeSync\\sync.dat", "context": "malicious"},
+  {"type": "file_path", "value": "C:\\Program Files (x86)\\Microsoft\\EdgeUpdate\\MicrosoftEdgeUpdate.exe", "context": "benign"},
+  {"type": "file", "value": "MicrosoftEdgeUpdate.exe", "context": "benign"},
+  {"type": "file", "value": "teams_helper.exe", "context": "benign"},
+  {"type": "url", "value": "https://edge-sync-update.com/api/v2/report", "context": "malicious", "defanged": true},
+  {"type": "domain", "value": "edge-sync-update.com", "context": "malicious", "defanged": true},
+  {"type": "domain", "value": "time.windows.com", "context": "benign"},
+  {"type": "domain", "value": "ocsp.digicert.com", "context": "benign"},
+  {"type": "command", "value": "schtasks /create /tn \"MsEdgeSyncTask\" /tr \"C:\\ProgramData\\MsEdgeSync\\msedgeupdate_svc.exe\" /sc onlogon /rl highest", "context": "malicious"},
+  {"type": "file_path", "value": "C:\\ProgramData\\MsEdgeSync\\msedgeupdate_svc.exe", "context": "malicious"},
+  {"type": "registry_key", "value": "HKCU\\Software\\MsEdgeSync\\cfg", "context": "malicious"},
+  {"type": "mutex", "value": "Local\\MsEdgeSync_SingleInstance", "context": "malicious"},
+  {"type": "file_path", "value": "C:\\Users\\jtan\\AppData\\Local\\Temp\\fin_q4.7z", "context": "malicious"},
+  {"type": "ip_address", "value": "198.51.100.23", "context": "malicious"},
+  {"type": "ip_address", "value": "192.168.20.5", "context": "benign"},
+  {"type": "hash", "value": "3b5f1c8e9a2d7f4b6c0e1a9d8b7c6f5e", "context": "malicious"},
+  {"type": "hash", "value": "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b", "context": "malicious"}
+ ]
+}

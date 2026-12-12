@@ -1,0 +1,23 @@
+{
+ "artifact": "eval/samples/keylogger_api_log.txt",
+ "families": [],
+ "actors": [],
+ "indicators": [
+  {"type": "file", "value": "winhelpsvc.exe", "context": "malicious"},
+  {"type": "api_import", "value": "SetWindowsHookExA", "context": "malicious"},
+  {"type": "api_import", "value": "GetAsyncKeyState", "context": "malicious"},
+  {"type": "api_import", "value": "GetKeyboardState", "context": "malicious"},
+  {"type": "api_import", "value": "GetForegroundWindow", "context": "malicious"},
+  {"type": "api_import", "value": "GetWindowTextW", "context": "malicious"},
+  {"type": "api_import", "value": "MapVirtualKeyW", "context": "malicious"},
+  {"type": "api_import", "value": "ToUnicodeEx", "context": "malicious"},
+  {"type": "api_import", "value": "GetClipboardData", "context": "malicious"},
+  {"type": "api_import", "value": "CreateFileW", "context": "malicious"},
+  {"type": "file_path", "value": "C:\\Users\\Public\\Libraries\\klg_cache.dat", "context": "malicious"},
+  {"type": "api_import", "value": "WriteFile", "context": "malicious"},
+  {"type": "email", "value": "user@example.com", "context": "unclear"},
+  {"type": "domain", "value": "smtp.mail-relay.example", "context": "malicious"},
+  {"type": "email", "value": "logs@mail-relay.example", "context": "malicious"},
+  {"type": "registry_key", "value": "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\WinHelpSvc", "context": "malicious"}
+ ]
+}

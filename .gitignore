@@ -40,3 +40,7 @@ backend/eval/dataset/out/
 # Phase 3B
 *.db.bak*
 siem/out/
+# Phase 2D: annotation of the private LockBit report (contains sample hashes)
+backend/eval/nlp_gold/private/
+backend/eval/nlp_eval/out/private/
+backend/eval/nlp_eval/out/*.log

@@ -1,0 +1,2260 @@
+{
+ "extraction": {
+  "regex": {
+   "types": {
+    "ip_address": [
+     7,
+     1,
+     2
+    ],
+    "ipv6": [
+     0,
+     0,
+     1
+    ],
+    "domain": [
+     9,
+     0,
+     10
+    ],
+    "url": [
+     11,
+     1,
+     5
+    ],
+    "onion": [
+     0,
+     0,
+     4
+    ],
+    "email": [
+     0,
+     0,
+     3
+    ],
+    "hash": [
+     0,
+     0,
+     6
+    ],
+    "file": [
+     19,
+     3,
+     27
+    ],
+    "file_path": [
+     17,
+     4,
+     16
+    ],
+    "registry_key": [
+     10,
+     1,
+     3
+    ],
+    "mutex": [
+     0,
+     0,
+     4
+    ],
+    "guid": [
+     0,
+     0,
+     3
+    ],
+    "cve": [
+     0,
+     0,
+     1
+    ],
+    "attack_technique": [
+     0,
+     0,
+     14
+    ],
+    "api_import": [
+     1,
+     0,
+     27
+    ],
+    "command": [
+     0,
+     0,
+     16
+    ]
+   },
+   "ctx": [
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "benign",
+     "unclear"
+    ],
+    [
+     "benign",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "benign",
+     "unclear"
+    ],
+    [
+     "benign",
+     "unclear"
+    ],
+    [
+     "benign",
+     "unclear"
+    ],
+    [
+     "benign",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "benign",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "benign",
+     "unclear"
+    ],
+    [
+     "benign",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "benign",
+     "unclear"
+    ],
+    [
+     "benign",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ]
+   ],
+   "defanged": [
+    0,
+    14
+   ],
+   "families": [
+    0,
+    8,
+    0
+   ],
+   "per_artifact": {
+    "credential_stealer_browser_log": {
+     "tp": 5,
+     "fp": 0,
+     "fn": 16,
+     "private": false,
+     "f1": 0.3846153846153846
+    },
+    "injection_runkey_report": {
+     "tp": 8,
+     "fp": 0,
+     "fn": 7,
+     "private": false,
+     "f1": 0.6956521739130436
+    },
+    "keylogger_api_log": {
+     "tp": 5,
+     "fp": 0,
+     "fn": 14,
+     "private": false,
+     "f1": 0.4166666666666667
+    },
+    "linux_botnet_advisory": {
+     "tp": 2,
+     "fp": 0,
+     "fn": 18,
+     "private": false,
+     "f1": 0.18181818181818182
+    },
+    "ransomware_note_encryption_log": {
+     "tp": 4,
+     "fp": 1,
+     "fn": 15,
+     "private": false,
+     "f1": 0.3333333333333333
+    },
+    "rat_c2_beacon_log": {
+     "tp": 6,
+     "fp": 2,
+     "fn": 6,
+     "private": false,
+     "f1": 0.6
+    },
+    "soc_ticket_triage_notes": {
+     "tp": 11,
+     "fp": 1,
+     "fn": 9,
+     "private": false,
+     "f1": 0.6874999999999999
+    },
+    "ti_blog_loader_campaign": {
+     "tp": 9,
+     "fp": 0,
+     "fn": 16,
+     "private": false,
+     "f1": 0.5294117647058824
+    },
+    "LockBit": {
+     "tp": 24,
+     "fp": 6,
+     "fn": 41,
+     "private": true,
+     "f1": 0.5052631578947369
+    }
+   }
+  },
+  "spaCy": {
+   "types": {
+    "ip_address": [
+     9,
+     1,
+     0
+    ],
+    "ipv6": [
+     1,
+     0,
+     0
+    ],
+    "domain": [
+     16,
+     0,
+     3
+    ],
+    "url": [
+     16,
+     1,
+     0
+    ],
+    "onion": [
+     4,
+     0,
+     0
+    ],
+    "email": [
+     3,
+     0,
+     0
+    ],
+    "hash": [
+     6,
+     1,
+     0
+    ],
+    "file": [
+     39,
+     0,
+     7
+    ],
+    "file_path": [
+     26,
+     4,
+     7
+    ],
+    "registry_key": [
+     10,
+     1,
+     3
+    ],
+    "mutex": [
+     3,
+     0,
+     1
+    ],
+    "guid": [
+     3,
+     0,
+     0
+    ],
+    "cve": [
+     1,
+     0,
+     0
+    ],
+    "attack_technique": [
+     14,
+     0,
+     0
+    ],
+    "api_import": [
+     27,
+     0,
+     1
+    ],
+    "command": [
+     12,
+     0,
+     4
+    ]
+   },
+   "ctx": [
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "benign",
+     "malicious"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "benign",
+     "malicious"
+    ],
+    [
+     "benign",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ]
+   ],
+   "defanged": [
+    14,
+    14
+   ],
+   "families": [
+    4,
+    8,
+    4
+   ],
+   "per_artifact": {
+    "credential_stealer_browser_log": {
+     "tp": 17,
+     "fp": 2,
+     "fn": 4,
+     "private": false,
+     "f1": 0.8500000000000001
+    },
+    "injection_runkey_report": {
+     "tp": 14,
+     "fp": 0,
+     "fn": 1,
+     "private": false,
+     "f1": 0.9655172413793104
+    },
+    "keylogger_api_log": {
+     "tp": 16,
+     "fp": 0,
+     "fn": 3,
+     "private": false,
+     "f1": 0.9142857142857143
+    },
+    "linux_botnet_advisory": {
+     "tp": 15,
+     "fp": 0,
+     "fn": 5,
+     "private": false,
+     "f1": 0.8571428571428571
+    },
+    "ransomware_note_encryption_log": {
+     "tp": 17,
+     "fp": 0,
+     "fn": 2,
+     "private": false,
+     "f1": 0.9444444444444444
+    },
+    "rat_c2_beacon_log": {
+     "tp": 11,
+     "fp": 1,
+     "fn": 1,
+     "private": false,
+     "f1": 0.9166666666666666
+    },
+    "soc_ticket_triage_notes": {
+     "tp": 18,
+     "fp": 1,
+     "fn": 2,
+     "private": false,
+     "f1": 0.9230769230769231
+    },
+    "ti_blog_loader_campaign": {
+     "tp": 23,
+     "fp": 0,
+     "fn": 2,
+     "private": false,
+     "f1": 0.9583333333333334
+    },
+    "LockBit": {
+     "tp": 59,
+     "fp": 4,
+     "fn": 6,
+     "private": true,
+     "f1": 0.9218749999999999
+    }
+   }
+  },
+  "merged": {
+   "types": {
+    "ip_address": [
+     9,
+     1,
+     0
+    ],
+    "ipv6": [
+     1,
+     0,
+     0
+    ],
+    "domain": [
+     16,
+     0,
+     3
+    ],
+    "url": [
+     16,
+     1,
+     0
+    ],
+    "onion": [
+     4,
+     0,
+     0
+    ],
+    "email": [
+     3,
+     0,
+     0
+    ],
+    "hash": [
+     6,
+     1,
+     0
+    ],
+    "file": [
+     40,
+     3,
+     6
+    ],
+    "file_path": [
+     26,
+     5,
+     7
+    ],
+    "registry_key": [
+     10,
+     1,
+     3
+    ],
+    "mutex": [
+     3,
+     0,
+     1
+    ],
+    "guid": [
+     3,
+     0,
+     0
+    ],
+    "cve": [
+     1,
+     0,
+     0
+    ],
+    "attack_technique": [
+     14,
+     0,
+     0
+    ],
+    "api_import": [
+     27,
+     0,
+     1
+    ],
+    "command": [
+     12,
+     0,
+     4
+    ]
+   },
+   "ctx": [
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "benign",
+     "malicious"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "benign",
+     "benign"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "benign",
+     "malicious"
+    ],
+    [
+     "benign",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "unclear",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "unclear"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ],
+    [
+     "malicious",
+     "malicious"
+    ]
+   ],
+   "defanged": [
+    14,
+    14
+   ],
+   "families": [
+    4,
+    8,
+    4
+   ],
+   "per_artifact": {
+    "credential_stealer_browser_log": {
+     "tp": 17,
+     "fp": 2,
+     "fn": 4,
+     "private": false,
+     "f1": 0.8500000000000001
+    },
+    "injection_runkey_report": {
+     "tp": 14,
+     "fp": 0,
+     "fn": 1,
+     "private": false,
+     "f1": 0.9655172413793104
+    },
+    "keylogger_api_log": {
+     "tp": 16,
+     "fp": 0,
+     "fn": 3,
+     "private": false,
+     "f1": 0.9142857142857143
+    },
+    "linux_botnet_advisory": {
+     "tp": 15,
+     "fp": 0,
+     "fn": 5,
+     "private": false,
+     "f1": 0.8571428571428571
+    },
+    "ransomware_note_encryption_log": {
+     "tp": 17,
+     "fp": 1,
+     "fn": 2,
+     "private": false,
+     "f1": 0.918918918918919
+    },
+    "rat_c2_beacon_log": {
+     "tp": 11,
+     "fp": 2,
+     "fn": 1,
+     "private": false,
+     "f1": 0.8799999999999999
+    },
+    "soc_ticket_triage_notes": {
+     "tp": 19,
+     "fp": 1,
+     "fn": 1,
+     "private": false,
+     "f1": 0.9500000000000001
+    },
+    "ti_blog_loader_campaign": {
+     "tp": 23,
+     "fp": 0,
+     "fn": 2,
+     "private": false,
+     "f1": 0.9583333333333334
+    },
+    "LockBit": {
+     "tp": 59,
+     "fp": 6,
+     "fn": 6,
+     "private": true,
+     "f1": 0.9076923076923076
+    }
+   }
+  }
+ },
+ "downstream": [
+  {
+   "artifact": "credential_stealer_browser_log",
+   "private": false,
+   "method": "regex",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 5,
+   "n_strings": 7,
+   "n_strong": 2,
+   "n_medium": 1,
+   "n_strong_medium": 3,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "credential_stealer_browser_log",
+   "private": false,
+   "method": "merged",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 19,
+   "n_strings": 8,
+   "n_strong": 4,
+   "n_medium": 0,
+   "n_strong_medium": 4,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "injection_runkey_report",
+   "private": false,
+   "method": "regex",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 8,
+   "n_strings": 5,
+   "n_strong": 3,
+   "n_medium": 2,
+   "n_strong_medium": 5,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "injection_runkey_report",
+   "private": false,
+   "method": "merged",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 14,
+   "n_strings": 5,
+   "n_strong": 3,
+   "n_medium": 2,
+   "n_strong_medium": 5,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "keylogger_api_log",
+   "private": false,
+   "method": "regex",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 5,
+   "n_strings": 5,
+   "n_strong": 3,
+   "n_medium": 1,
+   "n_strong_medium": 4,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "keylogger_api_log",
+   "private": false,
+   "method": "merged",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 16,
+   "n_strings": 6,
+   "n_strong": 3,
+   "n_medium": 4,
+   "n_strong_medium": 7,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "linux_botnet_advisory",
+   "private": false,
+   "method": "regex",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 2,
+   "n_strings": 5,
+   "n_strong": 1,
+   "n_medium": 2,
+   "n_strong_medium": 3,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "linux_botnet_advisory",
+   "private": false,
+   "method": "merged",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 14,
+   "n_strings": 7,
+   "n_strong": 1,
+   "n_medium": 4,
+   "n_strong_medium": 5,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "ransomware_note_encryption_log",
+   "private": false,
+   "method": "regex",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 5,
+   "n_strings": 7,
+   "n_strong": 6,
+   "n_medium": 3,
+   "n_strong_medium": 9,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "ransomware_note_encryption_log",
+   "private": false,
+   "method": "merged",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 18,
+   "n_strings": 8,
+   "n_strong": 6,
+   "n_medium": 5,
+   "n_strong_medium": 11,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "rat_c2_beacon_log",
+   "private": false,
+   "method": "regex",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 8,
+   "n_strings": 5,
+   "n_strong": 1,
+   "n_medium": 2,
+   "n_strong_medium": 3,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "rat_c2_beacon_log",
+   "private": false,
+   "method": "merged",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 13,
+   "n_strings": 5,
+   "n_strong": 1,
+   "n_medium": 3,
+   "n_strong_medium": 4,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "soc_ticket_triage_notes",
+   "private": false,
+   "method": "regex",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 12,
+   "n_strings": 8,
+   "n_strong": 6,
+   "n_medium": 1,
+   "n_strong_medium": 7,
+   "grounded": 1.0,
+   "benign_in_rule": 1,
+   "benign_strong": 1
+  },
+  {
+   "artifact": "soc_ticket_triage_notes",
+   "private": false,
+   "method": "merged",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 20,
+   "n_strings": 7,
+   "n_strong": 5,
+   "n_medium": 2,
+   "n_strong_medium": 7,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "ti_blog_loader_campaign",
+   "private": false,
+   "method": "regex",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 9,
+   "n_strings": 6,
+   "n_strong": 5,
+   "n_medium": 1,
+   "n_strong_medium": 6,
+   "grounded": 1.0,
+   "benign_in_rule": 1,
+   "benign_strong": 1
+  },
+  {
+   "artifact": "ti_blog_loader_campaign",
+   "private": false,
+   "method": "merged",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "warn",
+   "confidence": "medium",
+   "n_indicators": 21,
+   "n_strings": 7,
+   "n_strong": 4,
+   "n_medium": 3,
+   "n_strong_medium": 7,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "LockBit",
+   "private": true,
+   "method": "regex",
+   "generated_by": "gemini:gemini-3.6-flash",
+   "compiled": true,
+   "static_status": "pass",
+   "confidence": "medium",
+   "n_indicators": 30,
+   "n_strings": 8,
+   "n_strong": 6,
+   "n_medium": 6,
+   "n_strong_medium": 12,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  },
+  {
+   "artifact": "LockBit",
+   "private": true,
+   "method": "merged",
+   "generated_by": "gemini:gemini-3.5-flash-lite",
+   "compiled": true,
+   "static_status": "pass",
+   "confidence": "medium",
+   "n_indicators": 53,
+   "n_strings": 10,
+   "n_strong": 8,
+   "n_medium": 4,
+   "n_strong_medium": 12,
+   "grounded": 1.0,
+   "benign_in_rule": 0,
+   "benign_strong": 0
+  }
+ ]
+}

@@ -1,0 +1,20 @@
+{
+ "artifact": "eval/samples/injection_runkey_report.txt",
+ "families": [],
+ "actors": [],
+ "indicators": [
+  {"type": "file", "value": "updater_loader.exe", "context": "malicious"},
+  {"type": "file_path", "value": "C:\\Users\\Public\\svchost32.exe", "context": "malicious"},
+  {"type": "api_import", "value": "OpenProcess", "context": "malicious"},
+  {"type": "file", "value": "explorer.exe", "context": "unclear"},
+  {"type": "api_import", "value": "VirtualAllocEx", "context": "malicious"},
+  {"type": "api_import", "value": "WriteProcessMemory", "context": "malicious"},
+  {"type": "api_import", "value": "CreateRemoteThread", "context": "malicious"},
+  {"type": "api_import", "value": "CreateProcessA", "context": "malicious"},
+  {"type": "command", "value": "C:\\Users\\Public\\svchost32.exe -k netsvcs", "context": "malicious"},
+  {"type": "api_import", "value": "RegSetValueExA", "context": "malicious"},
+  {"type": "registry_key", "value": "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\updater", "context": "malicious"},
+  {"type": "url", "value": "http://malicious-update.top/payload.bin", "context": "malicious"},
+  {"type": "ip_address", "value": "192.168.56.101", "context": "malicious"}
+ ]
+}

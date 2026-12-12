@@ -1,0 +1,19 @@
+{
+ "artifact": "eval/samples/rat_c2_beacon_log.txt",
+ "families": ["RemoteMgr"],
+ "actors": [],
+ "indicators": [
+  {"type": "url", "value": "http://cdn-sync-check.top/gate.php", "context": "malicious"},
+  {"type": "url", "value": "http://cdn-sync-check.top/upload.php", "context": "malicious"},
+  {"type": "file", "value": "result.txt", "context": "malicious"},
+  {"type": "command", "value": "whoami /all", "context": "malicious"},
+  {"type": "url", "value": "http://203.0.113.91/tools/scr.dll", "context": "malicious"},
+  {"type": "domain", "value": "cdn-sync-check.top", "context": "malicious"},
+  {"type": "ip_address", "value": "203.0.113.91", "context": "malicious"},
+  {"type": "ip_address", "value": "198.51.100.47", "context": "malicious"},
+  {"type": "mutex", "value": "Global\\RMgr_7f3a91c2", "context": "malicious"},
+  {"type": "api_import", "value": "InternetOpenA", "context": "malicious"},
+  {"type": "api_import", "value": "InternetConnectA", "context": "malicious"},
+  {"type": "api_import", "value": "HttpSendRequestA", "context": "malicious"}
+ ]
+}

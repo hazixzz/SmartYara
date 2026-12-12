@@ -1,0 +1,24 @@
+{
+ "artifact": "eval/samples/ransomware_note_encryption_log.txt",
+ "families": ["LockByte"],
+ "actors": [],
+ "indicators": [
+  {"type": "file", "value": "README_RESTORE_FILES.txt", "context": "malicious"},
+  {"type": "email", "value": "restore-files@protonmail.example", "context": "malicious"},
+  {"type": "url", "value": "http://lockbyteabcxyz2k3l.onion/chat", "context": "malicious"},
+  {"type": "command", "value": "cmd.exe /c vssadmin.exe delete shadows /all /quiet", "context": "malicious"},
+  {"type": "command", "value": "cmd.exe /c bcdedit /set {default} recoveryenabled No", "context": "malicious"},
+  {"type": "command", "value": "wmic shadowcopy delete", "context": "malicious"},
+  {"type": "file", "value": "cmd.exe", "context": "unclear"},
+  {"type": "file", "value": "vssadmin.exe", "context": "unclear"},
+  {"type": "api_import", "value": "CryptAcquireContextW", "context": "malicious"},
+  {"type": "api_import", "value": "CryptGenKey", "context": "malicious"},
+  {"type": "api_import", "value": "CryptEncrypt", "context": "malicious"},
+  {"type": "api_import", "value": "FindFirstFileW", "context": "malicious"},
+  {"type": "api_import", "value": "FindNextFileW", "context": "malicious"},
+  {"type": "api_import", "value": "MoveFileExW", "context": "malicious"},
+  {"type": "file", "value": "report.docx", "context": "unclear"},
+  {"type": "file", "value": "report.docx.lockbyte", "context": "malicious"},
+  {"type": "file_path", "value": "C:\\Users\\Public\\README_RESTORE_FILES.txt", "context": "malicious"}
+ ]
+}

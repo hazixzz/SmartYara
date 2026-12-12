@@ -1,0 +1,22 @@
+SOC ticket INC-24117: suspicious process on FIN-LT-0425 (synthetic excerpt for SmartYARA evaluation)
+
+Analyst notes (tier 2)
+- EDR alert fired for msedgeupdate_svc.exe writing to C:\ProgramData\MsEdgeSync\sync.dat. The binary is
+  unsigned, sits in a user-writable folder and is not the real Edge updater. Treat as malicious.
+- The real updater, C:\Program Files (x86)\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe, is signed by
+  Microsoft and is benign; it was running at the same time, which caused the first false positive.
+- teams_helper.exe was flagged by the heuristic engine but it is whitelisted (company tool); not malicious.
+- msedgeupdate_svc.exe connects to hxxps://edge-sync-update[.]com/api/v2/report every 300 s. This is
+  the C2 channel; the domain edge-sync-update[.]com is not related to Microsoft.
+- DNS also shows queries to time.windows.com and ocsp.digicert.com, which are expected traffic.
+- Persistence: scheduled task created with
+  schtasks /create /tn "MsEdgeSyncTask" /tr "C:\ProgramData\MsEdgeSync\msedgeupdate_svc.exe" /sc onlogon /rl highest
+- The implant stores its config in HKCU\Software\MsEdgeSync\cfg and uses the mutex Local\MsEdgeSync_SingleInstance.
+- Exfiltrated archive: C:\Users\jtan\AppData\Local\Temp\fin_q4.7z, uploaded to 198.51.100.23 over HTTPS.
+- 192.168.20.5 is the internal file server the user mapped; benign.
+
+Hashes (from EDR)
+msedgeupdate_svc.exe MD5 3b5f1c8e9a2d7f4b6c0e1a9d8b7c6f5e
+sync.dat SHA-1 9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b
+
+Verdict: true positive (credential theft / data exfiltration). Escalated to IR.
