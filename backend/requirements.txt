@@ -15,3 +15,5 @@ plyara==2.2.8
 # Phase 2D: local NLP (no API key; offline once installed)
 spacy==3.8.21
 en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+# PDF reports: text extraction in an isolated child process (pure Python, BSD-3)
+pypdf==7.3.1
