@@ -12,3 +12,6 @@ slowapi==0.1.10
 cryptography==48.0.0
 numpy>=1.26
 plyara==2.2.8
+# Phase 2D: local NLP (no API key; offline once installed)
+spacy==3.8.21
+en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
