@@ -18,18 +18,23 @@ IconData statusIcon(String? status) => switch (status) {
       _ => Icons.info_outline,
     };
 
-// The "Automated review" panel on Rule Review: Environment 1's result for the
-// current version - overall status, calibrated confidence, the checklist rows
-// (expand for details), and each YARA rule in the version (e.g. the binary
-// rule and its companion ransom-note rule) with its own checks.
+// The "Automated review" panel on Rule Review: static validation's result for
+// the current version - overall status, calibrated confidence, the two test
+// environments (Environment 1: Kali analysis lab, Environment 2: Ubuntu SIEM),
+// the checklist rows (expand for details), and each YARA rule in the version
+// (e.g. the binary rule and its companion ransom-note rule) with its own checks.
+const staticValidationName = 'Static validation';
+const kaliLabName = 'Environment 1: Kali analysis lab';
+const ubuntuSiemName = 'Environment 2: Ubuntu SIEM (Wazuh)';
+
 class AutomatedReviewPanel extends StatelessWidget {
   final Map<String, dynamic>? validation;
   final String ruleText;
   final bool revalidating;
   final VoidCallback onRevalidate;
-  // Phase 3D: test on the labelled dataset in the Kali lab (null = hidden)
-  final bool datasetTesting;
-  final VoidCallback? onDatasetTest;
+  // Phase 3D: test in Environment 1: Kali analysis lab (null = hidden)
+  final bool kaliLabTesting;
+  final VoidCallback? onKaliLabTest;
 
   const AutomatedReviewPanel({
     super.key,
@@ -37,8 +42,8 @@ class AutomatedReviewPanel extends StatelessWidget {
     required this.ruleText,
     required this.revalidating,
     required this.onRevalidate,
-    this.datasetTesting = false,
-    this.onDatasetTest,
+    this.kaliLabTesting = false,
+    this.onKaliLabTest,
   });
 
   static List<Map<String, dynamic>> maps(dynamic list) =>
@@ -74,15 +79,16 @@ class AutomatedReviewPanel extends StatelessWidget {
             const SizedBox(width: 10),
             if (v != null) _statusChip(v['status'] as String?),
             const Spacer(),
-            if (onDatasetTest != null)
+            if (onKaliLabTest != null)
               TextButton.icon(
-                onPressed: (datasetTesting || revalidating) ? null : onDatasetTest,
-                icon: datasetTesting
+                onPressed: (kaliLabTesting || revalidating) ? null : onKaliLabTest,
+                icon: kaliLabTesting
                     ? const SizedBox(
                         width: 12, height: 12,
                         child: CircularProgressIndicator(strokeWidth: 2, color: _cyan))
                     : const Icon(Icons.biotech_outlined, size: 16, color: _cyan),
-                label: const Text('Test on dataset', style: TextStyle(color: _cyan)),
+                label: const Text('Test in Kali analysis lab',
+                    style: TextStyle(color: _cyan)),
               ),
             TextButton.icon(
               onPressed: revalidating ? null : onRevalidate,
@@ -102,7 +108,7 @@ class AutomatedReviewPanel extends StatelessWidget {
             )
           else ...[
             Text(
-                'Environment 1 (static) on version ${v['version']}, '
+                '$staticValidationName on version ${v['version']}, '
                 '${v['created'] ?? ''} UTC'
                 '${v['created_by'] != null ? ' by ${v['created_by']}' : ''}',
                 style: const TextStyle(color: Colors.white38, fontSize: 11)),
@@ -115,10 +121,15 @@ class AutomatedReviewPanel extends StatelessWidget {
               ),
             const SizedBox(height: 10),
             _confidenceLine(confidence),
-            if (v['dataset'] != null) ...[
-              const SizedBox(height: 10),
-              _datasetBox(Map<String, dynamic>.from(v['dataset'])),
-            ],
+            const SizedBox(height: 10),
+            _environmentLine(staticValidationName, v['status'] as String?,
+                'inside SmartYARA: compile, lint, strength, clean files, threat intel'),
+            if (v['kali_lab'] != null) ...[
+              const SizedBox(height: 6),
+              _kaliLabBox(Map<String, dynamic>.from(v['kali_lab'])),
+            ] else
+              _environmentLine(kaliLabName, null, _kaliLabReason(rows)),
+            _environmentLine(ubuntuSiemName, null, 'not run yet'),
             const SizedBox(height: 10),
             ...rows.map(_row),
             if (rules.length > 1) ...[
@@ -143,8 +154,42 @@ class AutomatedReviewPanel extends StatelessWidget {
                 color: statusColor(status), fontSize: 11, fontWeight: FontWeight.bold)),
       );
 
-  // The latest labelled-dataset test of this exact rule text (Kali lab).
-  Widget _datasetBox(Map<String, dynamic> d) {
+  // One line per validation step: name, status (null = not run) and a note.
+  Widget _environmentLine(String name, String? status, String note) => Padding(
+        padding: const EdgeInsets.only(top: 4),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Icon(status == null ? Icons.radio_button_unchecked : statusIcon(status),
+              color: statusColor(status), size: 14),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text.rich(TextSpan(children: [
+              TextSpan(
+                  text: name,
+                  style: const TextStyle(
+                      color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+              if (status != null)
+                TextSpan(
+                    text: '  ${status.toUpperCase()}',
+                    style: TextStyle(
+                        color: statusColor(status), fontSize: 11, fontWeight: FontWeight.bold)),
+              TextSpan(
+                  text: ' — $note',
+                  style: const TextStyle(color: Colors.white54, fontSize: 11)),
+            ])),
+          ),
+        ]),
+      );
+
+  // Why Environment 1 has no result: the checklist row says it (not run yet,
+  // or not available on this server).
+  static String _kaliLabReason(List<Map<String, dynamic>> rows) {
+    final row = rows.where((r) => r['id'] == 'kali_lab');
+    return row.isEmpty ? 'not run yet' : '${row.first['reason'] ?? 'not run yet'}';
+  }
+
+  // The latest Environment 1 (Kali analysis lab) test of this exact rule text,
+  // on the labelled dataset.
+  Widget _kaliLabBox(Map<String, dynamic> d) {
     final m = Map<String, dynamic>.from(d['metrics'] ?? {});
     String pct(dynamic x) => x == null ? '-' : '${((x as num) * 100).round()}%';
     String rate(dynamic x) => x == null ? '-' : '${((x as num) * 100).toStringAsFixed(2)}%';
@@ -164,10 +209,14 @@ class AutomatedReviewPanel extends StatelessWidget {
         Row(children: [
           Icon(statusIcon(status), color: statusColor(status), size: 16),
           const SizedBox(width: 6),
-          Text('Labelled dataset: ${d['dataset_family'] ?? d['family'] ?? 'no family'}',
-              style: const TextStyle(
-                  color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
-          const Spacer(),
+          Expanded(
+            child: Text(
+                '$kaliLabName — labelled dataset: '
+                '${d['dataset_family'] ?? d['family'] ?? 'no family'}',
+                style: const TextStyle(
+                    color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+          ),
+          const SizedBox(width: 8),
           Text('${d['created'] ?? ''} UTC',
               style: const TextStyle(color: Colors.white38, fontSize: 11)),
         ]),

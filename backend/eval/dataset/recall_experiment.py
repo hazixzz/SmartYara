@@ -1,5 +1,6 @@
-"""Recall experiment on the labelled dataset (Phase 3D follow-up). Offline:
-only the Kali VM (samples) and the LLM are used. Run from backend/:
+"""Recall experiment on the labelled dataset in Environment 1: Kali analysis
+lab (Phase 3D follow-up). Offline: only the Kali VM (samples) and the LLM are
+used. Run from backend/:
 
   python eval/dataset/recall_experiment.py
   python eval/dataset/recall_experiment.py --families LockBit,Remcos --k-max 5
@@ -16,7 +17,7 @@ minus the k_max training pool, so the comparison is fair):
   report+k5 (only when eval/dataset/reports/<family>.txt exists) the real
             report followed by the k5 strings artifact
 Rules: gemini:structured:rag (tiered) at temperature 0. "Effective" numbers
-count a rule that Environment 1 FAILs as 0 detections and 0 FP.
+count a rule that static validation FAILs as 0 detections and 0 FP.
 
 Outputs in eval/dataset/out/recall_<timestamp>/: results.csv, summary.md,
 rules/, artifacts_used/, clusters.json.
@@ -35,7 +36,7 @@ CONFIG = "gemini:structured:rag"
 COLUMNS = ["family", "variant", "rules", "blocked", "n_train", "n_test", "tp", "recall",
            "precision", "fp_clean", "fp_other", "fpr_clean", "fpr_other", "eff_tp",
            "eff_recall", "eff_precision", "eff_fp_clean", "eff_fp_other", "eff_fpr_clean",
-           "rule_files", "env1"]
+           "rule_files", "static"]
 
 group_metrics = rde.group_metrics     # one detector = several rules (clusters)
 
@@ -53,7 +54,7 @@ def variant_row(family, variant, rows, hits, *, test, others, n_clean, n_train) 
             "eff_precision": eff["precision"], "eff_fp_clean": eff["fp_clean"],
             "eff_fp_other": eff["fp_other"], "eff_fpr_clean": eff["fpr_clean"],
             "rule_files": "; ".join(r["rule_file"] for r in rows),
-            "env1": "; ".join(f"{r.get('env1_status')}" for r in rows)}
+            "static": "; ".join(f"{r.get('static_status')}" for r in rows)}
 
 def artifact_for(c, family, shas, min_samples, label) -> str:
     info = kali.tool(c, "strings", {"shas": shas, "min_samples": min_samples}, timeout=3600)
@@ -67,8 +68,8 @@ def summarise(results, families, variants, args_text) -> str:
     L = [f"# Recall experiment ({time.strftime('%Y-%m-%d %H:%M')})", "",
          f"Command: `{args_text}`  ",
          f"Config `{CONFIG}`, temperature {main.LLM_TEMPERATURE}. Every variant of a family is "
-         "scored on the SAME test set. Each cell: raw (effective). Effective = rules Environment 1 "
-         "FAILs count as 0 detections and 0 FP.", "",
+         "scored on the SAME test set. Each cell: raw (effective). Effective = rules static "
+         "validation FAILs count as 0 detections and 0 FP.", "",
          "| Family | Variant | Rules (blocked) | Train | Test | Recall | Precision | "
          "FP clean | FP other | FPR clean | FPR other |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for fam in families:
@@ -105,7 +106,7 @@ def main_cli(argv=None):
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--out", default=None)
     ap.add_argument("--from", dest="from_dir", default=None,
-                    help="re-score an earlier experiment's saved rules: Environment 1 again, "
+                    help="re-score an earlier experiment's saved rules: static validation again, "
                          "then a fresh scan (no new rules)")
     args = ap.parse_args(argv)
     main.LLM_TEMPERATURE = args.temperature
@@ -126,10 +127,10 @@ def main_cli(argv=None):
             with open(os.path.join(args.from_dir, "artifacts_used", r["artifact"]),
                       encoding="utf-8", errors="ignore") as f:
                 text = f.read()
-            new = asyncio.run(rde.env1_for(r, text))
-            print(f"[env1] {r['rule_file']}: {new['env1_status']} "
-                  f"({new['env1_fails'] or 'no fail'})", flush=True)
-            r.update(env1_status=new["env1_status"], env1_fails=new["env1_fails"])
+            new = asyncio.run(rde.static_for(r, text))
+            print(f"[static] {r['rule_file']}: {new['static_status']} "
+                  f"({new['static_fails'] or 'no fail'})", flush=True)
+            r.update(static_status=new["static_status"], static_fails=new["static_fails"])
         finish(rows, families, args.from_dir, stamp, c, manifest, confirmed, args, argv)
         return
     out = args.out or os.path.join(dl.OUT, f"recall_{stamp}")
@@ -184,7 +185,7 @@ def main_cli(argv=None):
                     with open(os.path.join(out, "rules", name + ".yar"), "w",
                               encoding="utf-8") as f:
                         f.write(r["rule_text"] + "\n")
-                    print(f"      -> {r['generated_by']}, env1={r.get('env1_status')}, "
+                    print(f"      -> {r['generated_by']}, static={r.get('static_status')}, "
                           f"{r['latency_s']}s", flush=True)
                     rows.append({"family": p["family"], "variant": variant, "cluster": n,
                                  "rule_file": name + ".yar", **r})

@@ -31,7 +31,7 @@ os.chdir(TMP)
 import main
 import yara
 from intel import attack, confidence
-from validation import env1, kali, sample_scan
+from validation import kali, sample_scan, static_validation
 from validation.benign_scan import BenignCorpus
 import dataset_lib as dl
 import kali_tool as kt
@@ -315,27 +315,27 @@ def test_eval_main_vs_companion_and_kind_contribution():
     assert kinds["url"]["fp_matches"] == 1 and "file_name" not in kinds   # companion excluded
 
 # ── 5. checklist row and 6. confidence ───────────────────────────────────────
-def test_checklist_dataset_row():
-    row = env1.dataset_row(None)
+def test_checklist_kali_lab_row():
+    row = static_validation.kali_lab_row(None)
     assert row["status"] == "warn" and "not run yet" in row["reason"]
     for status in ("pass", "warn", "fail"):
-        row = env1.dataset_row({"status": status, "reason": f"r-{status}",
+        row = static_validation.kali_lab_row({"status": status, "reason": f"r-{status}",
                                 "metrics": {"tp": 1, "recall": 0.5}})
         assert row["status"] == status and row["reason"] == f"r-{status}"
-        assert row["label"] == "Tested on labelled dataset" and row["metrics"]["tp"] == 1
+        assert row["label"] == "Tested in Environment 1: Kali analysis lab" and row["metrics"]["tp"] == 1
 
 def test_confidence_high_with_a_passing_dataset_test():
     good = dict(n_strong_medium=5, ti_verified=1, benign_hits=0, static_ok=True)
     assert confidence.calibrate(**good)[0] == "medium"
-    level, why = confidence.calibrate(**good, dataset_status="pass")
-    assert level == "high" and "labelled-dataset" in why
-    level, why = confidence.calibrate(**good, dataset_status="warn")
+    level, why = confidence.calibrate(**good, kali_lab_status="pass")
+    assert level == "high" and "Kali analysis lab" in why
+    level, why = confidence.calibrate(**good, kali_lab_status="warn")
     assert level == "medium" and "did not pass" in why
-    assert confidence.calibrate(**good, dataset_status="fail")[0] == "low"
+    assert confidence.calibrate(**good, kali_lab_status="fail")[0] == "low"
     # the other conditions are still required
-    assert confidence.calibrate(**{**good, "ti_verified": 0}, dataset_status="pass")[0] == "medium"
+    assert confidence.calibrate(**{**good, "ti_verified": 0}, kali_lab_status="pass")[0] == "medium"
     assert confidence.calibrate(**{**good, "n_strong_medium": 2},
-                                dataset_status="pass")[0] == "medium"
+                                kali_lab_status="pass")[0] == "medium"
 
 # ── 7/8. through the API: unreachable Kali, success, ownership ───────────────
 class FakeOllama:
@@ -428,90 +428,90 @@ def test_kali_unreachable_gives_a_clear_error_and_breaks_nothing():
                                            b"Connection timed out\r\n")
     subprocess.run = fake_run
     try:
-        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=ZxLoader",
+        r = client.post(f"/rules/{rid}/validate?environment=kali-lab&family=ZxLoader",
                         headers=A)
     finally:
         subprocess.run = original
     assert r.status_code == 503, r.text
     assert "can't be reached" in r.json()["detail"]     # friendly, and no lab address
     assert "192.168" not in r.text
-    assert audits("rule_validate_failed")[-1]["environment"] == "dataset"
+    assert audits("rule_validate_failed")[-1]["environment"] == "kali-lab"
     v = client.get(f"/rules/{rid}/validation", headers=A)     # the rest still works
-    assert v.status_code == 200 and v.json()["dataset"] is None
+    assert v.status_code == 200 and v.json()["kali_lab"] is None
     assert client.post(f"/rules/{rid}/validate", headers=A).status_code == 200
 
-def test_dataset_validation_is_stored_and_feeds_checklist_and_confidence():
+def test_kali_lab_validation_is_stored_and_feeds_checklist_and_confidence():
     rid = new_rule()
     fake = FakeKali(rule_name_of(rid))
     saved = patched(fake)
     try:
-        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=zxloader",
+        r = client.post(f"/rules/{rid}/validate?environment=kali-lab&family=zxloader",
                         headers=A)
     finally:
         restore(saved)
     assert r.status_code == 200, r.text
     body = r.json()
-    ds = body["dataset"]
+    ds = body["kali_lab"]
     assert ds["status"] == "pass" and ds["dataset_family"] == "ZxLoader"
     assert ds["metrics"]["recall"] == 0.75 and ds["metrics"]["fp_clean"] == 0
     assert "strings_tp" not in ds["metrics"]
-    row = next(x for x in body["checklist"] if x["id"] == "dataset")
+    row = next(x for x in body["checklist"] if x["id"] == "kali_lab")
     assert row["status"] == "pass" and "75%" in row["reason"]
     assert "put" in fake.calls and fake.calls.count("scan") == 1
     conn = sqlite3.connect(main.DB_PATH)
     envs = [x[0] for x in conn.execute("SELECT environment FROM rule_validations WHERE "
                                        "rule_id=? ORDER BY id", (rid,))]
     conn.close()
-    assert envs[-2:] == ["dataset", "env1"]       # env1 re-ran with the dataset result
+    assert envs[-2:] == ["kali-lab", "static"]    # static validation re-ran with the lab result
     logged = audits("rule_validate")[-1]
-    assert logged["environment"] == "dataset" and logged["recall"] == 0.75
+    assert logged["environment"] == "kali-lab" and logged["recall"] == 0.75
     # no verified threat intel here, so still not high, but the dataset is no longer missing
     assert "did not pass" not in body["report"]["confidence"]["reason"]
-    assert "not tested in the SIEM lab" not in body["report"]["confidence"]["reason"]
+    assert "not tested in the Kali analysis lab" not in body["report"]["confidence"]["reason"]
 
-def test_dataset_fp_on_clean_fails_and_lowers_confidence():
+def test_kali_lab_fp_on_clean_fails_and_lowers_confidence():
     rid = new_rule()
     saved = patched(FakeKali(rule_name_of(rid), clean_hits=("x.dll",)))
     try:
-        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=ZxLoader",
+        r = client.post(f"/rules/{rid}/validate?environment=kali-lab&family=ZxLoader",
                         headers=A)
     finally:
         restore(saved)
     body = r.json()
-    assert body["dataset"]["status"] == "fail"
-    assert next(x for x in body["checklist"] if x["id"] == "dataset")["status"] == "fail"
+    assert body["kali_lab"]["status"] == "fail"
+    assert next(x for x in body["checklist"] if x["id"] == "kali_lab")["status"] == "fail"
     assert body["report"]["confidence"]["level"] == "low"
 
 def test_no_samples_for_the_family_is_a_warning():
     rid = new_rule()
     saved = patched(FakeKali(rule_name_of(rid)))
     try:
-        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=Nothing",
+        r = client.post(f"/rules/{rid}/validate?environment=kali-lab&family=Nothing",
                         headers=A)
     finally:
         restore(saved)
-    row = next(x for x in r.json()["checklist"] if x["id"] == "dataset")
+    row = next(x for x in r.json()["checklist"] if x["id"] == "kali_lab")
     assert row["status"] == "warn" and "no samples for Nothing" in row["reason"]
 
 def test_ownership_404_admin_allowed_and_bad_environment():
     rid = new_rule(A)
     saved = patched(FakeKali(rule_name_of(rid)))
     try:
-        r = client.post(f"/rules/{rid}/validate?environment=dataset", headers=B)
+        r = client.post(f"/rules/{rid}/validate?environment=kali-lab", headers=B)
         assert r.status_code == 404
-        assert client.post(f"/rules/{rid}/validate", headers=ADMIN).status_code == 404  # env1
-        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=ZxLoader",
+        assert client.post(f"/rules/{rid}/validate", headers=ADMIN).status_code == 404  # static
+        r = client.post(f"/rules/{rid}/validate?environment=kali-lab&family=ZxLoader",
                         headers=ADMIN)
         assert r.status_code == 200, r.text
     finally:
         restore(saved)
     assert client.post(f"/rules/{rid}/validate?environment=wazuh", headers=A).status_code == 400
 
-def test_stale_dataset_result_is_ignored_after_an_edit():
+def test_stale_kali_lab_result_is_ignored_after_an_edit():
     rid = new_rule()
     saved = patched(FakeKali(rule_name_of(rid)))
     try:
-        client.post(f"/rules/{rid}/validate?environment=dataset&family=ZxLoader", headers=A)
+        client.post(f"/rules/{rid}/validate?environment=kali-lab&family=ZxLoader", headers=A)
     finally:
         restore(saved)
     text = client.get(f"/rules/{rid}/versions/1", headers=A).json()["rule_text"]
@@ -519,8 +519,8 @@ def test_stale_dataset_result_is_ignored_after_an_edit():
                    json={"rule_text": text.replace("and 2 of them", "and 3 of them")})
     assert r.status_code == 200, r.text
     v = client.get(f"/rules/{rid}/validation", headers=A).json()
-    assert v["dataset"] is None
-    assert next(x for x in v["checklist"] if x["id"] == "dataset")["status"] == "warn"
+    assert v["kali_lab"] is None
+    assert next(x for x in v["checklist"] if x["id"] == "kali_lab")["status"] == "warn"
 
 # ── Phase 3D follow-ups ──────────────────────────────────────────────────────
 def _rde():
@@ -530,9 +530,9 @@ def _rde():
 
 def test_effective_recall_counts_a_blocked_rule_as_zero():
     rde = _rde()
-    ok = {"family": "A", "compiled": True, "env1_status": "warn", "n_test": 10, "tp": 6,
+    ok = {"family": "A", "compiled": True, "static_status": "warn", "n_test": 10, "tp": 6,
           "recall": 0.6, "precision": 1.0, "fp_clean": 0, "fp_other": 0}
-    blocked = dict(ok, env1_status="fail", tp=9, recall=0.9, precision=0.2, fp_clean=40,
+    blocked = dict(ok, static_status="fail", tp=9, recall=0.9, precision=0.2, fp_clean=40,
                    fp_other=12)
     broken = dict(ok, compiled="False")
     assert rde.effective(ok) == {"blocked": False, "eff_tp": 6, "eff_recall": 0.6,
@@ -613,11 +613,11 @@ def test_cluster_rules_are_scored_as_one_detector():
     base = {"family": "FamA", "input": "train", "config": "g", "run": 1, "compiled": True,
             "generated_by": "x", "rule_text": "rule a { condition: true }",
             "target_family": "FamA", "target_type": "windows_pe"}
-    rows = [dict(base, cluster=1, _ns="g1", _main="C1", env1_status="warn",
+    rows = [dict(base, cluster=1, _ns="g1", _main="C1", static_status="warn",
                  rule_file="c1.yar", artifact="FamA_train_c1.txt"),
-            dict(base, cluster=2, _ns="g2", _main="C2", env1_status="warn",
+            dict(base, cluster=2, _ns="g2", _main="C2", static_status="warn",
                  rule_file="c2.yar", artifact="FamA_train_c2.txt"),
-            dict(base, cluster=3, _ns="g3", _main="C3", env1_status="fail",
+            dict(base, cluster=3, _ns="g3", _main="C3", static_status="fail",
                  rule_file="c3.yar", artifact="FamA_train_c3.txt")]
     hits = [H("family:FamA", "a1", "C1", ns="g1"), H("family:FamA", "a2", "C2", ns="g2"),
             H("family:FamA", "a1", "C2", ns="g2"), H("family:FamA", "a3", "C3", ns="g3"),
@@ -628,7 +628,7 @@ def test_cluster_rules_are_scored_as_one_detector():
     m = merged[0]
     assert (m["tp"], m["recall"], m["fp_clean"]) == (3, 0.75, 1)        # raw: all three rules
     assert (m["eff_tp"], m["eff_recall"], m["eff_fp_clean"]) == (2, 0.5, 0)   # c3 is blocked
-    assert m["env1_status"] == "warn" and "1 of 3" in m["env1_fails"]
+    assert m["static_status"] == "warn" and "1 of 3" in m["static_fails"]
 
 def test_dataset_evaluation_defaults_to_clusters_with_a_five_sample_pool():
     saved = {k: os.environ.pop(k, None) for k in ("DATASET_TRAIN_MODE", "DATASET_TRAIN_K")}
@@ -715,11 +715,11 @@ def test_fp_risk_is_estimated_until_a_dataset_run_then_tested():
     assert f'fp_risk = "{intel["fp_risk"]} (estimated)"' in text
     saved = patched(FakeKali(rule_name_of(rid)))           # 150 clean files, 0 FP
     try:
-        r = client.post(f"/rules/{rid}/validate?environment=dataset&family=ZxLoader", headers=A)
+        r = client.post(f"/rules/{rid}/validate?environment=kali-lab&family=ZxLoader", headers=A)
     finally:
         restore(saved)
     assert r.status_code == 200, r.text
-    m = r.json()["dataset"]["metrics"]
+    m = r.json()["kali_lab"]["metrics"]
     assert m["fpr_clean"] == 0.0 and m["fpr_other"] == 0.0 and m["n_clean"] == 150
     intel = client.get(f"/rules/{rid}/intel", headers=A).json()
     assert intel["fp_risk_basis"] == "tested" and intel["fp_risk"] == "medium"

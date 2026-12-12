@@ -32,7 +32,7 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   Map<String, dynamic>? _rule;
   Map<String, dynamic> _artifact = {};
   List<Map<String, dynamic>> _indicators = [];
-  // Environment 1 result for the current version (GET /rules/{id}/validation)
+  // static validation result for the current version (GET /rules/{id}/validation)
   Map<String, dynamic>? _validation;
   bool _revalidating = false;
   bool _reviewed = false;   // "I reviewed the automated results"
@@ -49,7 +49,7 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
   bool _exporting = false;
   Map<String, dynamic>? _intel;   // strength analysis (GET /rules/{id}/intel)
   bool _refreshingIntel = false;
-  bool _datasetTesting = false;
+  bool _kaliLabTesting = false;
   bool _labCanUse = false;   // only hides the button; the server enforces it
 
   bool get _dirty => _editor.text != _savedText;
@@ -173,25 +173,26 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
     }
   }
 
-  // Scans the saved rule in the Kali lab against the labelled dataset; the
-  // server then re-runs Environment 1 (new checklist row and confidence).
-  Future<void> _testOnDataset() async {
-    setState(() => _datasetTesting = true);
+  // Scans the saved rule in Environment 1: Kali analysis lab against the
+  // labelled dataset; the server then re-runs static validation (new checklist
+  // row and confidence).
+  Future<void> _testInKaliLab() async {
+    setState(() => _kaliLabTesting = true);
     try {
-      final v = await ApiService.validateRuleOnDataset(_ruleId);
+      final v = await ApiService.validateRuleInKaliLab(_ruleId);
       if (!mounted) return;
       setState(() {
         _validation = v;
         _reviewed = false;   // new results: review them again
       });
-      final d = v['dataset'] as Map<String, dynamic>?;
-      _snack('Dataset test ${'${d?['status'] ?? '?'}'.toUpperCase()}: ${d?['reason'] ?? ''}',
+      final d = v['kali_lab'] as Map<String, dynamic>?;
+      _snack('Kali analysis lab ${'${d?['status'] ?? '?'}'.toUpperCase()}: ${d?['reason'] ?? ''}',
           error: d?['status'] == 'fail');
       _loadIntel();
     } catch (e) {
       if (mounted) _snack('$e', error: true);
     } finally {
-      if (mounted) setState(() => _datasetTesting = false);
+      if (mounted) setState(() => _kaliLabTesting = false);
     }
   }
 
@@ -387,8 +388,8 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
                   ruleText: _savedText,
                   revalidating: _revalidating,
                   onRevalidate: _revalidate,
-                  datasetTesting: _datasetTesting,
-                  onDatasetTest: (_labCanUse && _isValid && !_dirty) ? _testOnDataset : null,
+                  kaliLabTesting: _kaliLabTesting,
+                  onKaliLabTest: (_labCanUse && _isValid && !_dirty) ? _testInKaliLab : null,
                 ),
                 const SizedBox(height: 20),
                 if (_intel != null) ...[

@@ -61,6 +61,20 @@ def load_json(name: str, default=None):
     except (OSError, ValueError):
         return default
 
+# result columns before the rename (Environment 1 used to mean the static
+# checks) -> today's names; old results.csv files still load
+OLD_COLUMNS = {"env1_status": "static_status", "env1_fails": "static_fails",
+               "env1_status_before": "static_status_before", "env1": "static"}
+
+def upgrade_row(row: dict) -> dict:
+    """A saved result row with today's column names."""
+    out = dict(row)
+    for old, new in OLD_COLUMNS.items():
+        if old in out:
+            value = out.pop(old)
+            out.setdefault(new, value)
+    return out
+
 def save_json(name: str, data) -> str:
     os.makedirs(CACHE, exist_ok=True)
     path = cache_path(name)

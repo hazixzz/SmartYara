@@ -18,6 +18,31 @@
 
 ---
 
+## Terminology
+
+In SmartYARA, an "environment" is always a test VM.
+
+| Name | Key | What it is | Status |
+|------|-----|------------|--------|
+| **Static validation (inside SmartYARA)** | `static` | The automatic checks the app runs on every rule version: compile (yara-python + YARA-X), lint, condition strength, grounding, clean-file scan, threat intel, ATT&CK, file type, robustness. Not an environment | runs on every rule |
+| **Environment 1: Kali analysis lab** | `kali-lab` | The Kali VM with the labelled malware dataset (Phase 3D). A rule is scanned there against its family's samples, other families' samples and clean files | optional, needs `LAB_ENABLED=true` |
+| **Environment 2: Ubuntu SIEM (Wazuh)** | `ubuntu-siem` | The Wazuh SIEM lab (Phase 3B) | not run yet |
+
+The key is what is stored in `rule_validations.environment` and used by the
+API (`POST /rules/{id}/validate?environment=static|kali-lab`). Before this
+naming, static validation was called "Environment 1" (`env1`) and the Kali
+lab test was the environment `dataset`:
+
+- `init_db()` converts old database rows (`env1` → `static`, `dataset` →
+  `kali-lab`) on start-up; running it again changes nothing.
+- The API still accepts `environment=env1` and `environment=dataset` as
+  deprecated aliases, and the approval endpoint accepts the old checklist row
+  ids `dataset` / `siem_lab` for `kali_lab` / `ubuntu_siem`.
+- The audit log is append-only, so entries written before the rename keep the
+  old names.
+
+---
+
 ## Step 1 — Get your API Keys (10 minutes)
 
 ### Gemini API Key (LLM for YARA generation)
@@ -333,8 +358,8 @@ python eval/run_eval.py --artifacts path\to\artifacts --benign path\to\clean_fil
   mitre_techniques, ti_verified, tightened and core_match (the strings match
   the artifact with the file-type check removed, since text samples are not
   PE files).
-- Phase 3A: Environment 1 runs on every rule; columns env1_status, n_pass,
-  n_warn, n_fail, yara_x_ok, benign_hits, n_strong_medium, has_wide,
+- Phase 3A: static validation runs on every rule; columns static_status,
+  n_pass, n_warn, n_fail, static_fails, yara_x_ok, benign_hits, n_strong_medium, has_wide,
   companion_rule, detected_techniques, observed_behaviours, and a second
   summary table.
 - Reproducibility: `--temperature` sets both models' sampling temperature
@@ -449,7 +474,7 @@ Editing or restoring a rule re-runs the analysis (TI from the cache only).
 
 ---
 
-## Rule quality, Environment 1 and the automated review (Phase 3A)
+## Rule quality, static validation and the automated review (Phase 3A)
 
 ### Rule-quality rules (all families; no family-specific values in code)
 
@@ -519,19 +544,20 @@ Editing or restoring a rule re-runs the analysis (TI from the cache only).
 
 | Level | When |
 |-------|------|
-| high | ≥ 1 IOC verified by threat intel for the target family, 0 clean-file hits, ≥ 3 strong/medium strings, **and a passing real-sample test**: the labelled dataset (Phase 3D) or the SIEM lab (Phase 3B) |
-| medium | the static checks pass (Environment 1 has no FAIL), no passing dataset/lab test yet |
-| low | otherwise, or the lab test failed, or the dataset test matched clean files |
+| high | ≥ 1 IOC verified by threat intel for the target family, 0 clean-file hits, ≥ 3 strong/medium strings, **and a passing real-sample test**: Environment 1: Kali analysis lab (Phase 3D) or Environment 2: Ubuntu SIEM (Wazuh) (Phase 3B) |
+| medium | static validation passes (no FAIL), no passing environment test yet |
+| low | otherwise, or the Ubuntu SIEM test failed, or the Kali analysis lab test matched clean files |
 
 A rule that was never tested on real samples can't be high. The reason is
 shown with the level and added to the rationale.
 
-### Environment 1: static validation
+### Static validation (inside SmartYARA)
 
-`backend/validation/env1.py` validates the current version of a rule (each
+`backend/validation/static_validation.py` validates the current version of a rule (each
 YARA rule in it separately) and stores the report in the `rule_validations`
-table. It runs automatically after generation and after every saved edit or
-restore; **Re-validate** (`POST /rules/{id}/validate`) runs it again.
+table (environment `static`). It runs automatically after generation and
+after every saved edit or restore; **Re-validate** (`POST /rules/{id}/validate`)
+runs it again.
 
 | Check | Fails when | Warns when |
 |-------|-----------|------------|
@@ -546,18 +572,23 @@ restore; **Re-validate** (`POST /rules/{id}/validate`) runs it again.
 | Robustness | – | < 3 strong/medium, or one IOC required on its own |
 | Confidence, self-check | info only | |
 
-Environment 2 (Phase 3B: Wazuh SIEM lab on Ubuntu + Kali with real samples)
-will write to the same table with environment `wazuh-ubuntu` / `wazuh-kali`.
+Environment 1: Kali analysis lab writes to the same table with environment
+`kali-lab`; Environment 2: Ubuntu SIEM (Wazuh) (Phase 3B) will use
+`ubuntu-siem`. The names are in `backend/validation/environments.py`.
 
 ### Automated review checklist and approval
 
 The six manually ticked items are replaced by ten automated rows from
-Environment 1: Rule compiles (yara-python + YARA-X) · Name & meta complete ·
+static validation: Rule compiles (yara-python + YARA-X) · Name & meta complete ·
 Strings relevant, grounded & robust · Condition strength · No false positives
 on clean files · IOCs verified by threat intel · MITRE mapping backed by
-evidence · Correct file-type targeting & encoding · Tested on labelled
-dataset (Phase 3D, see below) · Tested in SIEM lab (Ubuntu + Kali), which
-says "not run yet" until Phase 3B.
+evidence · Correct file-type targeting & encoding · Tested in Environment 1: Kali analysis lab
+(row id `kali_lab`, Phase 3D, see below) · Tested in Environment 2: Ubuntu SIEM (Wazuh) (row id
+`ubuntu_siem`), which says "not run yet" until Phase 3B.
+
+The **Automated review** panel lists the three steps: Static validation (its
+status and version), Environment 1: Kali analysis lab (its latest result, or
+why there is none) and Environment 2: Ubuntu SIEM (Wazuh) — not run yet.
 
 The analyst stays in the loop: they tick **I reviewed the automated results**
 and press Approve. The server blocks approval if any row is FAIL, if the rule
@@ -569,10 +600,10 @@ manual checklist.
 
 ---
 
-## Labelled-dataset evaluation in the Kali lab (Phase 3D)
+## Environment 1: Kali analysis lab — labelled-dataset evaluation (Phase 3D)
 
-Rules are tested on **real malware samples and clean files** before the SIEM
-lab. The samples (from MalwareBazaar) live **only inside the Kali VM**. The
+Rules are tested on **real malware samples and clean files** before
+Environment 2: Ubuntu SIEM (Wazuh). The samples (from MalwareBazaar) live **only inside the Kali VM**. The
 full procedure, the safety rules and how results are counted are in
 [backend/eval/dataset/README.md](backend/eval/dataset/README.md).
 
@@ -608,11 +639,13 @@ full procedure, the safety rules and how results are counted are in
   - The baseline is the family's YARA-Forge rules. `--repeat N` adds
     stability.
 - **In the app.**
-  - **Test on dataset** on Rule Review calls
-    `POST /rules/{id}/validate?environment=dataset`. The rule's owner or an
-    admin can use it; it is rate limited and audited.
-  - The result is stored in `rule_validations` (environment `dataset`) and
-    feeds the checklist row **Tested on labelled dataset**:
+  - **Test in Kali analysis lab** on Rule Review calls
+    `POST /rules/{id}/validate?environment=kali-lab` (deprecated alias:
+    `environment=dataset`). The rule's owner or an admin can use it; it is
+    rate limited and audited.
+  - The result is stored in `rule_validations` (environment `kali-lab`),
+    returned as `kali_lab` by `GET /rules/{id}/validation`, and feeds the
+    checklist row **Tested in Environment 1: Kali analysis lab**:
     - pass: recall ≥ `DATASET_MIN_RECALL` (0.7) and 0 FP;
     - warn: not run, no samples for the family, low recall or other-family
       matches;
@@ -621,21 +654,21 @@ full procedure, the safety rules and how results are counted are in
   - If Kali is unreachable, the endpoint returns 503 with a short friendly
     message, and nothing else is affected.
   - **FP risk says how it was measured.** It is `low (estimated)` (string
-    tiers + benign corpus) until a dataset or lab test of the same rule
+    tiers + benign corpus) until a Kali analysis lab test of the same rule
     text. Then it is recalculated from the measured false-positive rates,
-    e.g. `low (tested)` = 0 of ≥1,000 clean files. The dataset box shows
+    e.g. `low (tested)` = 0 of ≥1,000 clean files. The Kali lab box shows
     recall, precision and the false-positive rates. The model never sets
     `confidence` or `fp_risk`.
 - **Honest metrics.**
-  - "Effective" recall counts rules Environment 1 blocks as 0, because the
-    app can't approve them.
+  - "Effective" recall counts rules static validation blocks as 0, because
+    the app can't approve them.
   - Every macro average uses the same families, including those with no
     reference rule (counted as 0).
   - Results: Gemini 33% raw, 8% effective, vs 13% for the YARA-Forge
     reference over all 7 families.
   - Clustering the training samples into variants raised effective recall
     from 8% to 19% (18–20% over 3 runs) on the four families whose rules
-    pass Env1, with 0 false positives in every run. The reference scored 13%
+    pass static validation, with 0 false positives in every run. The reference scored 13%
     on the same samples.
   - Because clusters beat K=3 in every run, **`DATASET_TRAIN_MODE=clusters`
     is the default for the dataset evaluation**. Normal uploads are not
@@ -646,8 +679,9 @@ full procedure, the safety rules and how results are counted are in
 
 ## Lab switch
 
-The lab (Kali dataset now, Wazuh in Phase 3B) is optional. SmartYARA works
-without it: upload, generate, Environment 1, review, approve and export.
+The lab (Environment 1: Kali analysis lab now, Environment 2: Ubuntu SIEM
+(Wazuh) in Phase 3B) is optional. SmartYARA works without it: upload,
+generate, static validation, review, approve and export.
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
@@ -657,12 +691,12 @@ without it: upload, generate, Environment 1, review, approve and export.
 - `GET /lab/status` returns `{enabled, available, can_use, reason}`. It checks
   the lab only when it is enabled and the user may use it (short timeout,
   cached for 60 s), and never returns the host, user, key path or subnet.
-- **Test on dataset** is hidden unless `can_use` is true. The server enforces
+- **Test in Kali analysis lab** is hidden unless `can_use` is true. The server enforces
   the same rule: 403 when the lab is off or not for this user, 503 when it
   can't be reached. All are audited.
-- Without the lab, the checklist row **Tested on labelled dataset** is a
-  warning: "Not available on this server — Environment 1 only, confidence
-  capped at medium". Approval with a justification works as usual, and results
+- Without the lab, the checklist row **Tested in Environment 1: Kali analysis lab** is a
+  warning: "Not available on this server — static validation only,
+  confidence capped at medium". Approval with a justification works as usual, and results
   stored earlier still show.
 - New lab endpoints should call `require_lab()` (`main.py`) first.
 
@@ -703,11 +737,11 @@ All endpoints except register/login need `Authorization: Bearer <token>`.
 | POST | `/rules/{rule_id}/versions/{version}/restore` | Copy an old version into a new version |
 | GET | `/rules/{rule_id}/intel` | Strength analysis: strings with kind, tier, TI verdict and clean-file hits; target family and type; confidence; FP risk; benign scan; ATT&CK with evidence |
 | POST | `/rules/{rule_id}/intel/refresh` | Ask the TI providers again, bypassing the cache (rate limited, audited) |
-| GET | `/rules/{rule_id}/validation` | Latest Environment 1 report and automated checklist (`stale` if the rule changed since) |
-| POST | `/rules/{rule_id}/validate` | Re-run the analysis and Environment 1 (rate limited, audited) |
-| POST | `/rules/{rule_id}/validate?environment=dataset[&family=...]` | Test the rule on the labelled dataset in the Kali lab, then re-run Environment 1 (owner or admin, subject to the lab switch; rate limited, audited; 403 if the lab is off or not for this user, 503 if unreachable) |
+| GET | `/rules/{rule_id}/validation` | Latest static validation report and automated checklist (`stale` if the rule changed since); `kali_lab`: the latest Environment 1 result for this rule text |
+| POST | `/rules/{rule_id}/validate[?environment=static]` | Re-run the analysis and static validation (rate limited, audited). `environment=env1`: deprecated alias |
+| POST | `/rules/{rule_id}/validate?environment=kali-lab[&family=...]` | Test the rule in Environment 1: Kali analysis lab (labelled dataset), then re-run static validation (owner or admin, subject to the lab switch; rate limited, audited; 403 if the lab is off or not for this user, 503 if unreachable). `environment=dataset`: deprecated alias. `environment=ubuntu-siem`: 400, not run yet (Phase 3B) |
 | GET | `/lab/status` | Whether this user can run lab tests: `{enabled, available, can_use, reason}` |
-| POST | `/rules/{rule_id}/approve` | Approve: `{"reviewed": true, "justifications": {row_id: text}}`; blocked by FAIL rows or a stale validation |
+| POST | `/rules/{rule_id}/approve` | Approve: `{"reviewed": true, "justifications": {row_id: text}}`; blocked by FAIL rows or a stale validation. Old row ids `dataset` / `siem_lab` are accepted for `kali_lab` / `ubuntu_siem` |
 | GET | `/rules/{rule_id}/export` | Download an approved rule as `.yar` |
 | GET | `/dashboard/stats` | Counts of artifacts, rules, approved/draft rules, indicators |
 | GET | `/admin/users` | Admin: list users (role, active, last login, lockout) |
@@ -757,13 +791,13 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `RULE_MAX_PER_KIND` | `2` | Most strings of one kind in a rule (e.g. 2 onion addresses), so rules mix kinds |
 | `RULE_MIN_STRONG_MEDIUM` | `4` | Top a rule up from the artifact's candidates until it has this many strong/medium strings |
 | `STRING_MAX_LEN` | `80` | Longer strings are dropped as brittle (not URLs, registry keys or paths) |
-| `VALIDATE_RATE_LIMIT` | `10/minute` | Per user, for **Re-validate** and **Test on dataset** |
-| `LAB_ENABLED` / `LAB_ACCESS` | `false` / `admin` | Lab switch: use a lab at all, and by whom (`admin` or `all`) |
-| `KALI_HOST` / `KALI_USER` / `KALI_SSH_KEY` | – | The Kali lab VM (an IP inside `LAB_SUBNET`), its SSH user and private key path (forward slashes) |
+| `VALIDATE_RATE_LIMIT` | `10/minute` | Per user, for **Re-validate** and **Test in Kali analysis lab** |
+| `LAB_ENABLED` / `LAB_ACCESS` | `false` / `admin` | Lab switch: use the test environments at all, and by whom (`admin` or `all`) |
+| `KALI_HOST` / `KALI_USER` / `KALI_SSH_KEY` | – | Environment 1: Kali analysis lab VM (an IP inside `LAB_SUBNET`), its SSH user and private key path (forward slashes) |
 | `LAB_SUBNET` | – | The host-only lab network; anything outside it is refused |
 | `KALI_DATASET_DIR` | `/opt/smartyara-dataset` | Dataset folder on Kali |
 | `DATASET_FAMILIES` | `LockBit,AgentTesla,RedLineStealer,Remcos,AsyncRAT,Formbook,Mirai` | Families downloaded and evaluated |
-| `DATASET_MIN_RECALL` | `0.7` | Recall needed to pass **Tested on labelled dataset** |
+| `DATASET_MIN_RECALL` | `0.7` | Recall needed to pass **Tested in Environment 1: Kali analysis lab** |
 | `DATASET_TRAIN_MODE` | `clusters` | Dataset evaluation only: one rule per variant cluster of the training samples (`clusters`, beat K=3 in every run of the final comparison) or one rule from all K training samples (`k`). Normal uploads are not affected |
 | `DATASET_TRAIN_K` | `5` (clusters) / `3` (k) | Training samples per family in the dataset split |
 | `TI_ENRICH` | `false` | Show extra ThreatFox IOCs for the target family as "suggested, not in the artifact" (never added to the rule; see `backend/eval/dataset/README.md` for why it is off) |

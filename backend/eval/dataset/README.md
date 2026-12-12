@@ -1,9 +1,15 @@
-# Labelled-dataset evaluation (Phase 3D)
+# Environment 1: Kali analysis lab — labelled-dataset evaluation (Phase 3D)
 
 This folder evaluates SmartYARA's rules on **real malware samples** and
-**clean files**, before the Wazuh SIEM lab (Phase 3B). The samples come
-from MalwareBazaar, and they are stored and scanned **only inside the Kali
-Linux lab VM**.
+**clean files** in **Environment 1: Kali analysis lab**, before
+**Environment 2: Ubuntu SIEM (Wazuh)** (Phase 3B, not run yet). The samples
+come from MalwareBazaar, and they are stored and scanned **only inside the
+Kali Linux lab VM**.
+
+Terminology: **static validation (inside SmartYARA)** is the app's automatic
+checks on every rule (compile, lint, strength, clean-file scan, threat
+intel). It is not an environment; results from before the rename call it
+"Environment 1" / `env1` (see the main README, "Terminology").
 
 ## Safety rules
 
@@ -39,9 +45,9 @@ Linux lab VM**.
 | Clean Linux ELF files | Kali (`/usr/bin`, `/usr/lib`) | no |
 | `strings` of training samples | Kali, in `/dev/shm` | yes, read only |
 | Strings artifact | laptop (`artifacts/`) | no: strings only |
-| Rule generation (LLM, TI, Env1) | laptop | no |
+| Rule generation (LLM, TI, static validation) | laptop | no |
 | Rule scan (`yara -s`) | Kali, in `/dev/shm` | yes, read only |
-| `POST /rules/{id}/validate?environment=dataset` | backend → SSH → Kali | only on Kali |
+| `POST /rules/{id}/validate?environment=kali-lab` | backend → SSH → Kali | only on Kali |
 
 ## Settings (`backend/.env`)
 
@@ -124,7 +130,7 @@ own user:
    The default is clusters: one rule per variant cluster of a 5-sample
    training pool (see the final comparison).
    - It generates every rule with the normal pipeline (threat intel, tiers,
-     diversity, Environment 1) at temperature 0.
+     diversity, static validation) at temperature 0.
    - It scans all the rules on Kali at once.
    - Results go to `out/<timestamp>/`: `results.csv`, `per_string_hits.csv`,
      `summary.md` and `rules/`.
@@ -174,7 +180,7 @@ If anything goes wrong, revert to **before-dataset** (no samples) or
 ## Honest metrics: raw vs effective recall
 
 - **Raw** numbers count every generated rule.
-- **Effective** numbers count a rule that Environment 1 FAILs (or that
+- **Effective** numbers count a rule that static validation FAILs (or that
   doesn't compile) as **0 detections and 0 false positives**. The app
   refuses to approve such a rule, so it would never be deployed. A raw
   recall of 88% means nothing if the rule is blocked: in the first run,
@@ -189,12 +195,17 @@ If anything goes wrong, revert to **before-dataset** (no samples) or
     least one match), and the table shows how many (`n=`).
 - **Rebuilding a summary.** `run_dataset_eval.py --from <out dir>` rebuilds
   a summary from the saved rules with a fresh scan; no new rules are
-  generated. `--recheck-env1` also re-runs Environment 1 with the current
-  benign corpus and threat intel.
+  generated. `--recheck-static` also re-runs static validation with the
+  current benign corpus and threat intel (`--recheck-env1` is a deprecated
+  alias).
+- **Column names.** `results.csv` has `static_status`, `static_fails` and
+  `static_status_before` (the recall experiment: `static`). Results saved
+  before the rename have `env1_*` columns; `--from` and
+  `final_comparison.py` still read them.
 
 Corrected overall table of the final run (7 families; `train` input):
 
-| Config | Macro recall raw | Macro recall effective (Env1 at the time) | Effective after the .NET corpus + TI fix |
+| Config | Macro recall raw | Macro recall effective (static validation at the time) | Effective after the .NET corpus + TI fix |
 |---|---|---|---|
 | Gemini (RAG) | 33% | 6% | 8% |
 | Gemini (no RAG) | 32% | 5% | 7% |
@@ -206,9 +217,9 @@ Corrected overall table of the final run (7 families; `train` input):
 There is no matching reference rule for AgentTesla, Formbook or Mirai, so
 the reference counts 0 for them.
 
-## .NET assemblies in Environment 1's benign corpus
+## .NET assemblies in static validation's benign corpus
 
-Environment 1 scans every rule against the app's benign corpus
+Static validation scans every rule against the app's benign corpus
 (`BENIGN_DIR`). Its 300 files had almost no .NET assemblies, so rules built
 from .NET boilerplate (`System.*` names, `CompilationRelaxationsAttribute`,
 `4.0.0.0`) passed that scan but matched 166 of the 1,000 evaluation clean
@@ -228,13 +239,13 @@ python eval/dataset/build_dataset.py --push-index
   strings filter uses it too. It refuses if any file is shared with the
   evaluation set.
 
-Result: Environment 1 now fails all 6 .NET boilerplate rules of the
+Result: static validation now fails all 6 .NET boilerplate rules of the
 stability run (AgentTesla and Formbook) in its *own* clean-file check (77–129
 corpus hits; before, 0). Before, they failed only on condition strength.
 
 ## Recall experiment (`recall_experiment.py`)
 
-The experiment covers the families whose rules pass Environment 1:
+The experiment covers the families whose rules pass static validation:
 LockBit, RedLineStealer, Remcos and AsyncRAT.
 
 - **Fair test set.** The first 5 samples of each family's seeded order are
@@ -274,7 +285,7 @@ Results (raw = effective here; every variant had 0 false positives):
   comparison below, **clusters is the default**.
 - **A finding along the way:** `https://tox.chat/download.html` (a public
   messenger download page that many ransom notes point to) is linked by OTX
-  to 9 unrelated families. It made Environment 1 fail the LockBit rules as
+  to 9 unrelated families. It made static validation fail the LockBit rules as
   "linked to another family". Threat intel now treats an IOC linked to ≥3
   distinct families as shared infrastructure (`malicious_unattributed`),
   not as evidence for another family.
@@ -360,20 +371,23 @@ whole-file hashes and sample names.
 
 ## In the app
 
-`POST /rules/{id}/validate?environment=dataset[&family=...]` can be called
-by the rule's owner or an admin. It is rate limited and audited.
+**Test in Kali analysis lab** on Rule Review calls
+`POST /rules/{id}/validate?environment=kali-lab[&family=...]`
+(`environment=dataset` is a deprecated alias). The rule's owner or an admin
+can call it. It is rate limited and audited.
 
 - It scans the rule on Kali against the family's samples, all other
   families and the clean set, and stores the result in `rule_validations`
-  (environment `dataset`).
-- It then re-runs Environment 1, so the checklist row **"Tested on labelled
-  dataset"** and the confidence use it:
+  (environment `kali-lab`; rows stored as `dataset` are converted on
+  start-up).
+- It then re-runs static validation, so the checklist row **"Tested in Environment 1: Kali analysis lab"** (id
+  `kali_lab`) and the confidence use it:
   - **pass**: recall ≥ `DATASET_MIN_RECALL` and 0 false positives;
   - **warn**: not run, no samples for the family, low recall, or
     other-family matches;
   - **fail**: any clean-file match.
-- A passing dataset test counts like a passing lab test for **high**
-  confidence. High still also needs a TI-verified IOC, 0 clean hits and at
+- A passing Kali analysis lab test counts like a passing Ubuntu SIEM test
+  (Environment 2, Phase 3B) for **high** confidence. High still also needs a TI-verified IOC, 0 clean hits and at
   least 3 strong/medium strings.
 - If the lab is switched off or not for this user, the endpoint returns 403.
   If Kali is unreachable, it returns 503 with a short message, and nothing

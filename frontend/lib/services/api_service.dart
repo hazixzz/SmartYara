@@ -194,7 +194,8 @@ class ApiService {
     throw _error(response, 'Failed to approve rule');
   }
 
-  // The latest Environment 1 report and automated checklist for a rule.
+  // The latest static validation report and automated checklist for a rule
+  // ('kali_lab': the latest Environment 1: Kali analysis lab result, or null).
   static Future<Map<String, dynamic>?> getRuleValidation(int ruleId) async {
     final response = await http.get(
       Uri.parse('$baseUrl/rules/$ruleId/validation'),
@@ -205,10 +206,11 @@ class ApiService {
     throw _error(response, 'Failed to load the validation');
   }
 
-  // Re-runs the analysis and Environment 1 on the rule's current version.
+  // Re-runs the analysis and static validation on the rule's current version.
   static Future<Map<String, dynamic>> validateRule(int ruleId) async {
     final response = await http.post(
-      Uri.parse('$baseUrl/rules/$ruleId/validate'),
+      Uri.parse('$baseUrl/rules/$ruleId/validate')
+          .replace(queryParameters: {'environment': 'static'}),
       headers: await _authHeaders(),
     );
     if (response.statusCode == 200) return jsonDecode(response.body);
@@ -230,18 +232,22 @@ class ApiService {
     }
   }
 
-  // Scans the rule in the Kali lab against the labelled dataset (the family's
-  // samples, other families and clean files), then re-runs Environment 1.
-  // 403 when the lab is off or not for this user, 503 when it is unreachable.
-  static Future<Map<String, dynamic>> validateRuleOnDataset(int ruleId,
+  // Scans the rule in Environment 1: Kali analysis lab against the labelled
+  // dataset (the family's samples, other families and clean files), then
+  // re-runs static validation. 403 when the lab is off or not for this user,
+  // 503 when it is unreachable.
+  static Future<Map<String, dynamic>> validateRuleInKaliLab(int ruleId,
       {String? family}) async {
-    final query = {'environment': 'dataset', if (family != null && family.isNotEmpty) 'family': family};
+    final query = {
+      'environment': 'kali-lab',
+      if (family != null && family.isNotEmpty) 'family': family,
+    };
     final response = await http.post(
       Uri.parse('$baseUrl/rules/$ruleId/validate').replace(queryParameters: query),
       headers: await _authHeaders(),
     );
     if (response.statusCode == 200) return jsonDecode(response.body);
-    throw _error(response, 'Failed to test the rule on the labelled dataset');
+    throw _error(response, 'Failed to test the rule in the Kali analysis lab');
   }
 
   // Strength analysis of a rule: strings (kind, tier, threat-intel verdict,

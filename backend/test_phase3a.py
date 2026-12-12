@@ -1,4 +1,4 @@
-"""Phase 3A tests: rule-quality fixes (a-j), Environment 1 static validation,
+"""Phase 3A tests: rule-quality fixes (a-j), static validation,
 the automated review checklist and approval rules.
 Run from backend/: python test_phase3a.py  (also works with pytest).
 No network: threat intel is off or faked, the ATT&CK index is a small fake,
@@ -28,7 +28,7 @@ import main, rule_builder as rb
 from intel import attack, classify, confidence
 from intel.analyze import analyze_rule
 from intel.candidates import extract_candidates
-from validation import env1
+from validation import static_validation
 from validation.benign_scan import BenignCorpus
 from fastapi.testclient import TestClient
 
@@ -95,8 +95,8 @@ def intel_for(rule_text, artifact=PE_ARTIFACT, corpus=CORPUS, family=None):
 
 def report_for(rule_text, artifact=PE_ARTIFACT, intel=None, **kw):
     intel = intel or intel_for(rule_text, artifact)
-    return env1.run_env1(rule_text, intel=intel, artifact_text=artifact,
-                         indicators=main.extract_indicators_regex(artifact), **kw)
+    return static_validation.run_static(rule_text, intel=intel, artifact_text=artifact,
+                                        indicators=main.extract_indicators_regex(artifact), **kw)
 
 def check(report, cid):
     return next(c for c in report["checks"] if c["id"] == cid)
@@ -104,10 +104,10 @@ def check(report, cid):
 def lint_item(report, item):
     return next(i for i in check(report, "lint")["details"]["items"] if i["id"] == item)
 
-# ── Part 2: each Environment 1 check, pass and fail ──────────────────────────
+# ── Part 2: each static validation check, pass and fail ──────────────────────
 GOOD = report_for(GOOD_RULE)
 
-def test_env1_good_rule_has_no_fail():
+def test_static_good_rule_has_no_fail():
     assert GOOD["overall"] in ("pass", "warn")
     assert not [c["id"] for c in GOOD["checks"] if c["status"] == "fail"], GOOD["checks"]
     for cid in ("compile_yara_python", "condition", "grounding", "benign_scan",
@@ -116,17 +116,17 @@ def test_env1_good_rule_has_no_fail():
 
 def test_compile_checks_pass_and_fail():
     bad = 'rule Broken { strings: $a = "abcd" condition: $a and $missing }'
-    st, _ = env1.compile_yara_python(bad)
+    st, _ = static_validation.compile_yara_python(bad)
     assert st == "fail"
-    st, reason, _ = env1.compile_yara_x(bad)
+    st, reason, _ = static_validation.compile_yara_x(bad)
     assert st == "fail" and "YARA-X" in reason
-    assert env1.compile_yara_x(GOOD_RULE)[0] == "pass"
+    assert static_validation.compile_yara_x(GOOD_RULE)[0] == "pass"
 
 def test_yara_x_missing_is_a_warning():
     saved = sys.modules.get("yara_x")
     sys.modules["yara_x"] = None   # makes "import yara_x" raise ImportError
     try:
-        st, reason, _ = env1.compile_yara_x(GOOD_RULE)
+        st, reason, _ = static_validation.compile_yara_x(GOOD_RULE)
         report = report_for(GOOD_RULE)
     finally:
         if saved is not None:
@@ -273,10 +273,10 @@ def test_robustness_pass_and_warn():
 def test_confidence_never_high_without_lab_and_self_check_is_info():
     ok = _with_ti(intel_for(GOOD_RULE, family="TestFam"), {"zx-c2-update.top": "verified_family"})
     r = report_for(GOOD_RULE, intel=ok)
-    assert r["confidence"]["level"] == "medium" and "SIEM lab" in r["confidence"]["reason"]
-    lab = report_for(GOOD_RULE, intel=ok, lab={"status": "pass"})
+    assert r["confidence"]["level"] == "medium" and "Ubuntu SIEM" in r["confidence"]["reason"]
+    lab = report_for(GOOD_RULE, intel=ok, siem={"status": "pass"})
     assert lab["confidence"]["level"] == "high"
-    assert next(x for x in lab["checklist"] if x["id"] == "siem_lab")["status"] == "pass"
+    assert next(x for x in lab["checklist"] if x["id"] == "ubuntu_siem")["status"] == "pass"
     sc = check(r, "self_check")
     assert sc["status"] == "info" and "malware file, not the report" in sc["reason"]
     assert sc["details"]["matched"] == ["ZxLoader_Injector"]
@@ -284,8 +284,8 @@ def test_confidence_never_high_without_lab_and_self_check_is_info():
 def test_checklist_rows():
     ids = [r["id"] for r in GOOD["checklist"]]
     assert ids == ["compiles", "name_meta", "strings", "condition", "no_fp", "threat_intel",
-                   "mitre", "file_type", "dataset", "siem_lab"]
-    lab = next(r for r in GOOD["checklist"] if r["id"] == "siem_lab")
+                   "mitre", "file_type", "kali_lab", "ubuntu_siem"]
+    lab = next(r for r in GOOD["checklist"] if r["id"] == "ubuntu_siem")
     assert lab["status"] == "warn" and "not run yet" in lab["reason"]
 
 # ── Part 1: rule-quality fixes (a-j) ─────────────────────────────────────────
@@ -521,11 +521,11 @@ def test_h_companion_ransom_note_rule():
 
 def test_i_confidence_is_calibrated_by_code():
     lvl, why = confidence.calibrate(n_strong_medium=5, ti_verified=2, benign_hits=0, static_ok=True)
-    assert lvl == "medium" and "not tested in the SIEM lab" in why
+    assert lvl == "medium" and "not tested in the Kali analysis lab" in why
     assert confidence.calibrate(n_strong_medium=5, ti_verified=2, benign_hits=0, static_ok=True,
-                                lab_passed=True)[0] == "high"
+                                siem_passed=True)[0] == "high"
     assert confidence.calibrate(n_strong_medium=5, ti_verified=0, benign_hits=0, static_ok=True,
-                                lab_passed=True)[0] == "medium"
+                                siem_passed=True)[0] == "medium"
     assert confidence.calibrate(n_strong_medium=5, ti_verified=2, benign_hits=0,
                                 static_ok=False)[0] == "low"
     # the model can't set it: a spec claiming "high" still gets the code's value
@@ -599,11 +599,11 @@ def justifications(rule_id, headers=A, text="Checked by hand; acceptable for thi
     rows = client.get(f"/rules/{rule_id}/validation", headers=headers).json()["checklist"]
     return {r["id"]: text for r in rows if r["status"] == "warn"}
 
-def test_env1_runs_after_generation_and_after_edit():
+def test_static_validation_runs_after_generation_and_after_edit():
     up = upload()
     rid = up["rule_id"]
     assert up["validation_status"] in ("pass", "warn")
-    assert validations(rid) == [(1, "env1", up["validation_status"])]
+    assert validations(rid) == [(1, "static", up["validation_status"])]
     v = client.get(f"/rules/{rid}/validation", headers=A).json()
     assert v["version"] == 1 and v["stale"] is False and len(v["checklist"]) == 10
     rule = client.get(f"/artifacts/{up['artifact_id']}/rule", headers=A).json()
@@ -636,7 +636,7 @@ def test_approval_blocked_on_fail():
 def test_warn_needs_justification_and_it_is_audited():
     rid = upload()["rule_id"]
     warn_rows = justifications(rid)
-    assert "siem_lab" in warn_rows     # the lab row always warns until Phase 3B
+    assert "ubuntu_siem" in warn_rows     # the lab row always warns until Phase 3B
     r = client.post(f"/rules/{rid}/approve", headers=A, json={"reviewed": True})
     assert r.status_code == 400 and "Justify" in r.json()["detail"]
     short = {k: "too short" for k in warn_rows}
@@ -650,7 +650,7 @@ def test_warn_needs_justification_and_it_is_audited():
                     json={"reviewed": True, "justifications": warn_rows})
     assert r.status_code == 200, r.text
     logged = audit_actions("rule_approve")[-1]
-    assert logged["justifications"] == warn_rows and "siem_lab" in logged["warnings"]
+    assert logged["justifications"] == warn_rows and "ubuntu_siem" in logged["warnings"]
     snap = json.loads(sqlite3.connect(main.DB_PATH).execute(
         "SELECT checklist FROM yara_rules WHERE id=?", (rid,)).fetchone()[0])
     assert snap["format"] == "automated-v1" and snap["reviewed"] is True

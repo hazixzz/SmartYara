@@ -23,7 +23,7 @@ from intel import enrich
 from intel.classify import TI_KINDS, classify_string
 from intel.ti import TI_CACHE_SCHEMA, TIConfig, lookup_strings, providers_status
 from validation.benign_scan import BENIGN_CACHE_SCHEMA, BenignCorpus
-from validation import env1, kali, lab, sample_scan
+from validation import environments as envs, kali, lab, sample_scan, static_validation
 from log_safety import install as install_log_filter, log_line, mask_values
 from upload_check import REJECT_MESSAGE, detect_binary_type
 from yara_safe import INCLUDE_MESSAGE, clean_error, has_include, safe_compile
@@ -131,7 +131,7 @@ BENIGN_DIR      = os.getenv("BENIGN_DIR") or os.path.join(   # empty -> the defa
 BENIGN_DROP_THRESHOLD = float(os.getenv("BENIGN_DROP_THRESHOLD", "0.05"))
 INTEL_REFRESH_RATE_LIMIT = os.getenv("INTEL_REFRESH_RATE_LIMIT", "5/minute")   # per user
 
-# Phase 3A: rule-quality limits (passed to the builder) and Environment 1
+# Phase 3A: rule-quality limits (passed to the builder) and static validation
 RULE_OPTIONS = {
     "max_weak": int(os.getenv("RULE_MAX_WEAK", "4")),
     "max_strings": int(os.getenv("RULE_MAX_STRINGS", str(rule_builder.MAX_STRINGS))),
@@ -141,11 +141,11 @@ RULE_OPTIONS = {
 }
 VALIDATE_RATE_LIMIT = os.getenv("VALIDATE_RATE_LIMIT", "10/minute")   # per user
 MIN_JUSTIFICATION = 10   # characters, for each WARN row at approval
-# Phase 3D: the labelled dataset in the Kali lab VM (validation/kali.py). Only
-# used when LAB_ENABLED=true; LAB_ACCESS says by whom (validation/lab.py)
+# Phase 3D: Environment 1: Kali analysis lab, the labelled dataset in the Kali
+# VM (validation/kali.py). Only used when LAB_ENABLED=true; LAB_ACCESS says by
+# whom (validation/lab.py). Names of the steps: validation/environments.py
 LAB_CONFIG = kali.LabConfig.from_env()
 DATASET_MIN_RECALL = float(os.getenv("DATASET_MIN_RECALL", "0.7"))
-VALIDATION_ENVIRONMENTS = ("env1", "dataset")
 
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "uploads")
 DB_PATH    = os.getenv("DB_PATH", "smartyara.db")
@@ -287,6 +287,20 @@ def _backup_before_migration(conn):
     shutil.copy2(DB_PATH, backup)
     log_line(f"[db] backed up database to {backup} before migrating")
 
+def migrate_environment_names(conn) -> dict:
+    """rule_validations.environment: 'env1' -> 'static', 'dataset' ->
+    'kali-lab' (the rename of 2026-12). Idempotent: a second run finds
+    nothing to change. Returns {old name: rows converted}. The audit log is
+    append-only and keeps the old names (readers map them with
+    environments.canonical)."""
+    changed = {}
+    for old, new in envs.DEPRECATED.items():
+        n = conn.execute("UPDATE rule_validations SET environment=? WHERE environment=?",
+                         (new, old)).rowcount
+        if n:
+            changed[old] = n
+    return changed
+
 def init_db():
     conn = get_db()
     _backup_before_migration(conn)
@@ -378,14 +392,15 @@ def init_db():
         CREATE TRIGGER IF NOT EXISTS audit_logs_no_delete
             BEFORE DELETE ON audit_logs
             BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
-        -- Validation runs of a rule version: 'env1' (static, Phase 3A),
-        -- 'dataset' (labelled samples in the Kali lab, Phase 3D), later
-        -- 'wazuh-ubuntu' / 'wazuh-kali' (SIEM lab, Phase 3B)
+        -- Validation runs of a rule version: 'static' (static validation,
+        -- Phase 3A), 'kali-lab' (Environment 1: Kali analysis lab, labelled
+        -- dataset, Phase 3D), later 'ubuntu-siem' (Environment 2: Ubuntu
+        -- SIEM (Wazuh), Phase 3B). Before the rename: 'env1' / 'dataset'.
         CREATE TABLE IF NOT EXISTS rule_validations (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             rule_id     INTEGER NOT NULL,
             version     INTEGER NOT NULL,
-            environment TEXT NOT NULL,          -- 'env1' | 'dataset' | 'wazuh-ubuntu' | 'wazuh-kali'
+            environment TEXT NOT NULL,          -- 'static' | 'kali-lab' | 'ubuntu-siem'
             status      TEXT NOT NULL,          -- overall: 'pass' | 'warn' | 'fail'
             report      TEXT NOT NULL,          -- JSON
             rule_hash   TEXT NOT NULL,          -- SHA-256 of the validated rule text
@@ -404,6 +419,7 @@ def init_db():
         for col, coltype in migrations.items():
             if col not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coltype}")
+    migrate_environment_names(conn)
     # Every rule needs a version 1 in its history
     conn.execute("""
         INSERT INTO rule_versions (rule_id, version, rule_text, is_valid, source,
@@ -1513,10 +1529,11 @@ def store_intel(conn, rule_id: int, intel: dict, tightening: Optional[dict] = No
 
 def apply_fp_risk_basis(conn, rule_id: int, intel: Optional[dict] = None):
     """fp_risk is "estimated" (from the benign-corpus scan and the string
-    tiers) until a dataset or lab test of THIS rule text measures it; then it
+    tiers) until an environment test (Kali analysis lab) of THIS rule text
+    measures it; then it
     is recalculated from the measured false-positive rates ("tested")."""
     rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
-    ds = latest_dataset_test(conn, rule)
+    ds = latest_kali_lab_test(conn, rule)
     if ds and ds.get("metrics"):
         level, reason = sample_scan.measured_fp_risk(ds["metrics"])
         conn.execute("UPDATE yara_rules SET fp_risk=?, fp_risk_reason=?, fp_risk_basis='tested' "
@@ -1528,7 +1545,7 @@ def apply_fp_risk_basis(conn, rule_id: int, intel: Optional[dict] = None):
         if intel is not None:
             intel["fp_risk_basis"] = "estimated"
 
-# ── Environment 1: static validation of a rule version (Phase 3A) ────────────
+# ── Static validation of a rule version (Phase 3A) ───────────────────────────
 def rule_hash(rule_text: str) -> str:
     return hashlib.sha256((rule_text or "").strip().encode()).hexdigest()
 
@@ -1538,75 +1555,90 @@ def _artifact_indicators(conn, artifact_id: int) -> list[dict]:
 
 def store_validation(conn, rule_id: int, intel: dict, artifact_text: str,
                      user_id: Optional[int]) -> dict:
-    """Run Environment 1 on the rule's current version, save it in
+    """Run static validation on the rule's current version, save it in
     rule_validations and put the calibrated confidence on the rule. The
     caller commits. Returns the stored row as a dict."""
     rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
-    report = env1.run_env1(rule["rule_text"] or "", intel=intel, artifact_text=artifact_text,
-                           indicators=_artifact_indicators(conn, rule["artifact_id"]),
-                           ti_providers=providers_status(TI_CONFIG),
-                           dataset=latest_dataset_test(conn, rule))
+    report = static_validation.run_static(
+        rule["rule_text"] or "", intel=intel, artifact_text=artifact_text,
+        indicators=_artifact_indicators(conn, rule["artifact_id"]),
+        ti_providers=providers_status(TI_CONFIG),
+        kali_lab=latest_kali_lab_test(conn, rule))
     cur = conn.execute(
         "INSERT INTO rule_validations (rule_id, version, environment, status, report, rule_hash, "
         "created, created_by) VALUES (?,?,?,?,?,?,?,?)",
-        (rule_id, rule["current_version"], "env1", report["overall"], json.dumps(report),
+        (rule_id, rule["current_version"], envs.STATIC, report["overall"], json.dumps(report),
          rule_hash(rule["rule_text"]), utc_now(), user_id))
     conn.execute("UPDATE yara_rules SET confidence=?, confidence_reason=? WHERE id=?",
                  (report["confidence"]["level"], report["confidence"]["reason"], rule_id))
     return {"id": cur.lastrowid, "version": rule["current_version"], "status": report["overall"],
             "report": report}
 
-def latest_dataset_test(conn, rule) -> Optional[dict]:
-    """The newest labelled-dataset test of exactly this rule text (a test of
-    an older text doesn't count), as stored by store_dataset_test()."""
+def _env_names(key: str) -> tuple:
+    """A key and its deprecated name(s), for reading rows a migration may not
+    have converted yet (e.g. a DB restored from a backup while running)."""
+    return (key,) + tuple(old for old, new in envs.DEPRECATED.items() if new == key)
+
+def latest_kali_lab_test(conn, rule) -> Optional[dict]:
+    """The newest Environment 1 (Kali analysis lab) test of exactly this rule
+    text (a test of an older text doesn't count), as stored by
+    store_kali_lab_test()."""
+    names = _env_names(envs.KALI_LAB)
     row = conn.execute("SELECT id, report, created FROM rule_validations WHERE rule_id=? AND "
-                       "environment='dataset' AND rule_hash=? ORDER BY id DESC LIMIT 1",
-                       (rule["id"], rule_hash(rule["rule_text"]))).fetchone()
+                       f"environment IN ({','.join('?' * len(names))}) AND rule_hash=? "
+                       "ORDER BY id DESC LIMIT 1",
+                       (rule["id"], *names, rule_hash(rule["rule_text"]))).fetchone()
     if not row:
         return None
-    return {**json.loads(row["report"]), "validation_id": row["id"], "created": row["created"]}
+    return {**envs.normalize_report(json.loads(row["report"])),
+            "validation_id": row["id"], "created": row["created"]}
 
-def store_dataset_test(conn, rule, result: dict, user_id: Optional[int]) -> int:
+def store_kali_lab_test(conn, rule, result: dict, user_id: Optional[int]) -> int:
     """Save a sample_scan.dataset_test() result in rule_validations
-    (environment 'dataset'). The caller commits."""
+    (environment 'kali-lab'). The caller commits."""
     cur = conn.execute(
         "INSERT INTO rule_validations (rule_id, version, environment, status, report, rule_hash, "
         "created, created_by) VALUES (?,?,?,?,?,?,?,?)",
-        (rule["id"], rule["current_version"], "dataset", result["status"], json.dumps(result),
+        (rule["id"], rule["current_version"], envs.KALI_LAB, result["status"], json.dumps(result),
          rule_hash(rule["rule_text"]), utc_now(), user_id))
     return cur.lastrowid
 
 def latest_validation(conn, rule) -> Optional[dict]:
-    """The newest Environment 1 run for the rule, with "stale": True when the
+    """The newest static validation of the rule, with "stale": True when the
     rule changed after it (then it must be re-validated before approval)."""
+    names = _env_names(envs.STATIC)
     row = conn.execute("SELECT v.*, u.username AS created_by_name FROM rule_validations v "
                        "LEFT JOIN users u ON u.id = v.created_by "
-                       "WHERE v.rule_id=? AND v.environment='env1' ORDER BY v.id DESC LIMIT 1",
-                       (rule["id"],)).fetchone()
+                       f"WHERE v.rule_id=? AND v.environment IN ({','.join('?' * len(names))}) "
+                       "ORDER BY v.id DESC LIMIT 1",
+                       (rule["id"], *names)).fetchone()
     if not row:
         return None
     out = dict(row)
-    out["report"] = json.loads(out["report"])
+    out["environment"] = envs.canonical(out["environment"])
+    out["report"] = envs.normalize_report(json.loads(out["report"]))
     out["stale"] = (row["version"] != rule["current_version"]
                     or row["rule_hash"] != rule_hash(rule["rule_text"]))
     out["checklist"] = out["report"].get("checklist") or []
-    out["checklist_status"] = env1.checklist_status(out["checklist"]) if out["checklist"] else None
-    ds = latest_dataset_test(conn, rule)
+    out["checklist_status"] = (static_validation.checklist_status(out["checklist"])
+                               if out["checklist"] else None)
+    ds = latest_kali_lab_test(conn, rule)
     if not ds and lab.known_unavailable():
         # the stored row says "not run yet"; here it can't be run at all. Still a
-        # WARN, so approval with a justification works as before.
-        not_run = env1.dataset_row(None)["reason"]
+        # WARN, so approval with a justification works as before. (Rows stored
+        # before the rename said "Re-test on the labelled dataset ...")
         out["checklist"] = [dict(r, reason=lab.MSG_ROW_UNAVAILABLE)
-                            if r["id"] == env1.DATASET_ROW[0] and r["reason"] == not_run else r
+                            if r["id"] == static_validation.KALI_LAB_ROW[0]
+                            and r["reason"].startswith("not run yet") else r
                             for r in out["checklist"]]
         out["report"]["checklist"] = out["checklist"]
-    out["dataset"] = None if not ds else {
+    out["kali_lab"] = None if not ds else {
         k: ds.get(k) for k in ("validation_id", "created", "status", "reason", "family",
                                "dataset_family", "metrics", "confirmed_only", "min_recall",
                                "families", "seconds")}
-    if out["dataset"] and out["dataset"]["metrics"]:
-        out["dataset"]["metrics"] = {k: v for k, v in out["dataset"]["metrics"].items()
-                                     if k not in ("strings_tp", "strings_fp")}
+    if out["kali_lab"] and out["kali_lab"]["metrics"]:
+        out["kali_lab"]["metrics"] = {k: v for k, v in out["kali_lab"]["metrics"].items()
+                                      if k not in ("strings_tp", "strings_fp")}
     return out
 
 def _rule_context(conn, rule_id: int) -> tuple:
@@ -1623,7 +1655,7 @@ def _rule_context(conn, rule_id: int) -> tuple:
 async def refresh_rule_intel(rule_id: int, ti_mode: str = "network",
                              validate_as: Optional[int] = None, validate: bool = True) -> dict:
     """Re-analyse a rule's current text and store it, then re-run
-    Environment 1 on it. Used after an edit (cache only), by "refresh intel",
+    static validation on it. Used after an edit (cache only), by "refresh intel",
     by "re-validate", and in the background after an upload whose
     threat-intel lookups were still running. validate_as: the user who
     triggered it (None for background runs)."""
@@ -1730,7 +1762,7 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
                       if info.get(k) is not None} or None
         store_intel(conn, rule_id, intel, tightening=info.get("tightening"),
                     generation=generation)
-        # Environment 1: static validation of version 1, right away
+        # static validation of version 1, right away
         validation = store_validation(conn, rule_id, intel, text, user["id"])
         if intel.get("ti_pending"):
             # lookups still running: finish them, then re-validate
@@ -1743,7 +1775,7 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
                    "rag_sources": [s["name"] for s in rag_sources],
                    "fp_risk": intel["fp_risk"] if intel else None,
                    "target_family": intel["target_family"]["name"] if intel else None,
-                   "env1": validation["status"] if validation else None})
+                   "static": validation["status"] if validation else None})
     conn.commit()
     conn.close()
 
@@ -1858,6 +1890,9 @@ def get_rule(artifact_id: int, user=Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="No rule found")
     rule = dict(rule)
     rule["checklist"] = json.loads(rule["checklist"]) if rule["checklist"] else None
+    if rule["checklist"] and rule["checklist"].get("rows"):
+        # an approval snapshot taken before the rename: show today's row names
+        rule["checklist"]["rows"] = envs.normalize_rows(rule["checklist"]["rows"])
     for key in ("rag_sources", "attack_techniques", "observed_behaviours"):
         rule[key] = json.loads(rule[key]) if rule.get(key) else []
     artifact = dict(artifact)
@@ -1869,8 +1904,8 @@ def get_rule(artifact_id: int, user=Depends(get_current_user)):
             "validation": _validation_response(validation)}
 
 # ── Rule review: edit, versions, approve, export ──────────────────────────────
-# Approval is based on the automated review checklist from Environment 1
-# (validation/env1.py checklist_rows): FAIL rows block it, WARN rows need a
+# Approval is based on the automated review checklist from static validation
+# (validation/static_validation.py checklist_rows): FAIL rows block it, WARN rows need a
 # written justification, and the analyst must confirm they reviewed it.
 MAX_RULE_BYTES  = 100 * 1024
 MAX_NOTE_LENGTH = 500
@@ -1882,7 +1917,9 @@ class RuleEditRequest(BaseModel):
 
 class ApproveRequest(BaseModel):
     reviewed: bool = False                     # "I reviewed the automated results"
-    justifications: dict[str, str] = {}        # checklist row id -> why a WARN is acceptable
+    # checklist row id -> why a WARN is acceptable (deprecated row ids
+    # "dataset" / "siem_lab" are accepted for "kali_lab" / "ubuntu_siem")
+    justifications: dict[str, str] = {}
 
 def _validation_response(v: Optional[dict]) -> Optional[dict]:
     if not v:
@@ -1891,7 +1928,7 @@ def _validation_response(v: Optional[dict]) -> Optional[dict]:
             "status": v["status"], "stale": v["stale"], "created": v["created"],
             "created_by": v.get("created_by_name"), "checklist": v["checklist"],
             "checklist_status": v["checklist_status"], "report": v["report"],
-            "dataset": v.get("dataset")}
+            "kali_lab": v.get("kali_lab")}
 
 def _owned_rule(conn, rule_id: int, user) -> sqlite3.Row:
     """The rule if it belongs to the current user; otherwise 404 (not 403),
@@ -1982,7 +2019,7 @@ def edit_rule(rule_id: int, req: RuleEditRequest, request: Request,
 def _reanalyse_after_change(rule_id: int, user_id: Optional[int] = None):
     """After an edit or restore: tiers, ATT&CK and the benign scan are redone
     for the new text (threat intel from the cache, no network), and
-    Environment 1 validates the new version."""
+    static validation runs on the new version."""
     try:
         asyncio.run(refresh_rule_intel(rule_id, "cache", validate_as=user_id))
     except Exception as e:   # the edit is saved either way; the old validation is now stale
@@ -2080,12 +2117,17 @@ def approve_rule(rule_id: int, req: ApproveRequest, request: Request,
         conn.close()
         raise HTTPException(status_code=400,
                             detail="Confirm that you reviewed the automated results")
+    given = {envs.canonical_row(k): v for k, v in req.justifications.items()
+             if k not in envs.DEPRECATED_ROWS}
+    for old, new in envs.DEPRECATED_ROWS.items():      # deprecated ids, if the new one is absent
+        if req.justifications.get(old) and not given.get(new):
+            given[new] = req.justifications[old]
     justifications = {}
     missing = []
     for r in rows:
         if r["status"] != "warn":
             continue
-        text = (req.justifications.get(r["id"]) or "").strip()[:MAX_JUSTIFICATION]
+        text = (given.get(r["id"]) or "").strip()[:MAX_JUSTIFICATION]
         if len(text) < MIN_JUSTIFICATION:
             missing.append(r["label"])
         else:
@@ -2121,7 +2163,7 @@ def approve_rule(rule_id: int, req: ApproveRequest, request: Request,
 
 @app.get("/rules/{rule_id}/validation")
 def get_rule_validation(rule_id: int, user=Depends(get_current_user)):
-    """The latest Environment 1 report and automated checklist for the rule
+    """The latest static validation report and automated checklist for the rule
     (stale: the rule changed since; re-validate before approving)."""
     conn = get_db()
     rule = _owned_rule(conn, rule_id, user)
@@ -2148,33 +2190,40 @@ def require_lab(user, request: Request, target: tuple, environment: str):
 @app.post("/rules/{rule_id}/validate")
 @limiter.limit(lambda: VALIDATE_RATE_LIMIT, key_func=user_rate_key)
 async def validate_rule(rule_id: int, request: Request,
-                        environment: str = Query("env1", max_length=20),
+                        environment: str = Query(envs.STATIC, max_length=20),
                         family: Optional[str] = Query(None, max_length=100),
                         user=Depends(get_current_user)):
-    """environment=env1 (default): re-run the analysis (threat intel from the
-    cache, then the providers for anything missing) and Environment 1 on the
-    rule's current version. environment=dataset: scan the rule in the Kali
-    lab against the labelled dataset (the family's samples, other families,
-    clean files), store it, then re-run Environment 1 so the checklist row
-    and the confidence use it. family overrides the rule's target family."""
-    if environment not in VALIDATION_ENVIRONMENTS:
-        raise HTTPException(status_code=400, detail="environment must be env1 or dataset")
-    if environment != "env1":
+    """environment=static (default): re-run the analysis (threat intel from
+    the cache, then the providers for anything missing) and static validation
+    on the rule's current version. environment=kali-lab (Environment 1: Kali
+    analysis lab): scan the rule against the labelled dataset (the family's
+    samples, other families, clean files), store it, then re-run static
+    validation so the checklist row and the confidence use it. family
+    overrides the rule's target family. Deprecated aliases: env1 -> static,
+    dataset -> kali-lab. ubuntu-siem (Environment 2) is not run yet."""
+    environment = envs.canonical(environment)
+    if environment == envs.UBUNTU_SIEM:
+        raise HTTPException(status_code=400,
+                            detail=f"{envs.NAMES[envs.UBUNTU_SIEM]} is not run yet (Phase 3B)")
+    if environment not in envs.RUNNABLE:
+        raise HTTPException(status_code=400,
+                            detail="environment must be static or kali-lab")
+    if environment != envs.STATIC:
         require_lab(user, request, ("rule", rule_id), environment)
     conn = get_db()
-    rule = (_rule_for_owner_or_admin(conn, rule_id, user) if environment == "dataset"
+    rule = (_rule_for_owner_or_admin(conn, rule_id, user) if environment == envs.KALI_LAB
             else _owned_rule(conn, rule_id, user))
     conn.close()
     reject_includes(rule["rule_text"])     # a rule stored before includes were blocked
     if not rule["is_valid"]:
         raise HTTPException(status_code=400, detail="The rule does not compile; fix it first")
-    if environment == "dataset":
-        return await _validate_on_dataset(rule, request, user, family)
+    if environment == envs.KALI_LAB:
+        return await _validate_in_kali_lab(rule, request, user, family)
     intel = await refresh_rule_intel(rule_id, "network", validate_as=user["id"])
     v = intel["validation"]
     conn = get_db()
     audit(conn, "rule_validate", user=user, request=request, target=("rule", rule_id),
-          details={"version": v["version"], "validation_id": v["id"], "environment": "env1",
+          details={"version": v["version"], "validation_id": v["id"], "environment": envs.STATIC,
                    "status": v["status"],
                    "confidence": v["report"]["confidence"]["level"],
                    "failed": [c["id"] for c in v["report"]["checks"] if c["status"] == "fail"]})
@@ -2194,8 +2243,8 @@ def _rule_for_owner_or_admin(conn, rule_id: int, user) -> sqlite3.Row:
         raise HTTPException(status_code=404, detail="Rule not found")
     return rule
 
-async def _validate_on_dataset(rule, request: Request, user, family: Optional[str]) -> dict:
-    """POST /rules/{id}/validate?environment=dataset (see validate_rule)."""
+async def _validate_in_kali_lab(rule, request: Request, user, family: Optional[str]) -> dict:
+    """POST /rules/{id}/validate?environment=kali-lab (see validate_rule)."""
     target = (family or "").strip() or rule["target_family"]
     try:
         result = await asyncio.to_thread(sample_scan.dataset_test, rule["rule_text"], target,
@@ -2206,7 +2255,7 @@ async def _validate_on_dataset(rule, request: Request, user, family: Optional[st
         conn = get_db()
         audit(conn, "rule_validate_failed", user=user, request=request,
               target=("rule", rule["id"]),
-              details={"environment": "dataset", "error": why})
+              details={"environment": envs.KALI_LAB, "error": why})
         conn.commit()
         conn.close()
         raise HTTPException(status_code=503, detail=lab.MSG_UNREACHABLE + (
@@ -2217,17 +2266,17 @@ async def _validate_on_dataset(rule, request: Request, user, family: Optional[st
                               result.get("reason") or "")
     m = result.get("metrics") or {}
     conn = get_db()
-    vid = store_dataset_test(conn, rule, result, user["id"])
+    vid = store_kali_lab_test(conn, rule, result, user["id"])
     audit(conn, "rule_validate", user=user, request=request, target=("rule", rule["id"]),
           details={"version": rule["current_version"], "validation_id": vid,
-                   "environment": "dataset", "status": result["status"],
+                   "environment": envs.KALI_LAB, "status": result["status"],
                    "family": result.get("dataset_family"), "recall": m.get("recall"),
                    "fp_clean": m.get("fp_clean"), "fp_other": m.get("fp_other")})
     apply_fp_risk_basis(conn, rule["id"])
     conn.commit()
     conn.close()
-    # Environment 1 again (cached threat intel), so the checklist row and the
-    # confidence include the dataset result
+    # static validation again (cached threat intel), so the checklist row and
+    # the confidence include the Kali lab result
     await refresh_rule_intel(rule["id"], "cache", validate_as=user["id"])
     conn = get_db()
     fresh = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule["id"],)).fetchone()

@@ -8,8 +8,8 @@ Offline: only the Kali VM (samples, scanned there) and the LLM are used.
 
 For every family and variant: recall over all test samples and over the
 label-confirmed ones only, precision, FPR clean (all clean files) and FPR
-other (other families' samples); raw and effective (rules Environment 1 FAILs
-count as 0 detections and 0 FP). Gemini variants run --repeat times at
+other (other families' samples); raw and effective (rules static validation
+FAILs count as 0 detections and 0 FP). Gemini variants run --repeat times at
 temperature 0 (the strings artifacts are built once; only generation
 repeats); the table shows mean and min-max. The reference rules are scored
 from the saved reference scan on the same test samples; "best single rule" is
@@ -141,7 +141,7 @@ def summarise(results, families, decision, info, args_text) -> str:
          "samples (the family's samples minus the 5-sample training pool). Gemini cells: mean "
          "(min–max over runs), or one value when every run gave the same. Label-confirmed "
          "macro averages leave out families with no confirmed test sample. Recall is "
-         "effective (Env1-blocked rules count as 0); raw recall "
+         "effective (rules blocked by static validation count as 0); raw recall "
          "is in results.csv and in the last table. FPR clean is over "
          f"{info['n_clean']} clean files, FPR other over {info['n_other']} other-family samples.",
          "", "| Family | Test (confirmed) | Variant | Rules (blocked) | Recall | Recall, label-confirmed "
@@ -217,7 +217,7 @@ def main_cli(argv=None):
     families = [f.strip() for f in args.families.split(",") if f.strip()]
     if args.summary_only:
         with open(os.path.join(args.out, "results.csv"), encoding="utf-8") as f:
-            results = list(csv.DictReader(f))
+            results = [dl.upgrade_row(r) for r in csv.DictReader(f)]
         for r in results:
             r["run"] = int(r["run"])
         decision = decide(results, families)
@@ -289,7 +289,7 @@ def main_cli(argv=None):
                         with open(os.path.join(out, "rules", rule_file), "w",
                                   encoding="utf-8") as f:
                             f.write(r["rule_text"] + "\n")
-                        print(f"      -> {r['generated_by']}, env1={r.get('env1_status')}",
+                        print(f"      -> {r['generated_by']}, static={r.get('static_status')}",
                               flush=True)
                         rows.append({"family": p["family"], "variant": variant, "run": run,
                                      "rule_file": rule_file, **r})

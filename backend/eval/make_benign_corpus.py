@@ -13,7 +13,7 @@ The same --seed gives the same sample, so results are repeatable.
 
 .NET assemblies (Phase 3D follow-up): `--add-dotnet 150` ADDS that many clean
 .NET assemblies (PE files with a CLR header) from the .NET Framework folders
-and the GAC to the existing corpus, so Environment 1's clean scan also sees
+and the GAC to the existing corpus, so static validation's clean scan also sees
 .NET boilerplate (System.*, CompilerServices attributes, 4.0.0.0 versions).
 `--exclude-hashes eval/dataset/cache/clean_manifest.csv` skips every file
 whose SHA-256 is in the labelled dataset's evaluation clean set, so the two

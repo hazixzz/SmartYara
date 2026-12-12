@@ -24,7 +24,7 @@ sys.path.insert(0, BACKEND)
 os.chdir(TMP)
 import main, yara, yara_safe
 from intel import attack
-from validation import benign_scan, env1, sample_scan
+from validation import benign_scan, sample_scan, static_validation
 from fastapi.testclient import TestClient
 
 attack._index_cache[attack.INDEX_PATH] = {"attack_version": "test", "software": {},
@@ -113,8 +113,8 @@ def test_safe_compilers_never_read_the_file():
         raise AssertionError("expected an error")
     except Exception as e:
         assert MARKER not in str(e) and "includes are disabled" in str(e)
-    for status, reason, *_ in (env1.compile_yara_python(INCLUDE_RULE),
-                               env1.compile_yara_x(INCLUDE_RULE)):
+    for status, reason, *_ in (static_validation.compile_yara_python(INCLUDE_RULE),
+                               static_validation.compile_yara_x(INCLUDE_RULE)):
         assert status == "fail" and "include directives are not allowed" in reason
         no_leak(reason)
     assert main.validate_yara(INCLUDE_RULE) == (False, "include directives are not allowed")
@@ -154,7 +154,7 @@ def test_stored_include_rule_cannot_be_validated_approved_restored_or_exported()
     rid = new_rule()
     plant(rid, INCLUDE_RULE)
     calls = [client.post(f"/rules/{rid}/validate", headers=A),
-             client.post(f"/rules/{rid}/validate?environment=dataset", headers=A),
+             client.post(f"/rules/{rid}/validate?environment=kali-lab", headers=A),
              client.post(f"/rules/{rid}/approve", headers=A,
                          json={"reviewed": True, "justifications": {}})]
     for r in calls:

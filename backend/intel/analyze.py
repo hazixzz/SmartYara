@@ -97,7 +97,8 @@ async def analyze_rule(rule_text: str, *, artifact_text: str = "",
     """ti_mode: "cache" (cached results only, no network), "network"
     (cache, then providers), "refresh" (ignore the cache), "off".
     Confidence is calibrated by code (intel.confidence) and is never "high"
-    here: that needs a SIEM-lab test, which Environment 1 records later."""
+    here: that needs an environment test (Environment 1: Kali analysis lab or
+    Environment 2: Ubuntu SIEM), which static validation records later."""
     rules = parse_rules(rule_text)
     values = [s["value"] for r in rules for s in r["strings"] if s["type"] == "text"]
     kinds = {v: context_kind(v, classify_string(v), artifact_text) for v in values}

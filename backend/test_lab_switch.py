@@ -100,8 +100,8 @@ def status(headers):
     no_lab_details(r.text)
     return r.json()
 
-def dataset(rid, headers):
-    r = client.post(f"/rules/{rid}/validate?environment=dataset", headers=headers)
+def kali_lab(rid, headers):
+    r = client.post(f"/rules/{rid}/validate?environment=kali-lab", headers=headers)
     no_lab_details(r.text)
     return r
 
@@ -116,9 +116,9 @@ def audits(action):
     conn.close()
     return [json.loads(r[0]) for r in rows]
 
-def dataset_row(rid, headers=A):
+def kali_lab_row(rid, headers=A):
     v = client.get(f"/rules/{rid}/validation", headers=headers).json()
-    return next(r for r in v["checklist"] if r["id"] == "dataset")
+    return next(r for r in v["checklist"] if r["id"] == "kali_lab")
 
 # ── 1. the switch ────────────────────────────────────────────────────────────
 def test_status_needs_a_login():
@@ -168,7 +168,7 @@ def test_status_unreachable_and_auth_failed_show_only_a_generic_reason():
 def test_nothing_connects_when_disabled():
     setup_lab("false", "all")
     rid = new_rule()
-    status(A), status(ADMIN), dataset(rid, A), dataset(rid, ADMIN)
+    status(A), status(ADMIN), kali_lab(rid, A), kali_lab(rid, ADMIN)
     client.get(f"/rules/{rid}/validation", headers=A)
     assert client.post(f"/rules/{rid}/validate", headers=A).status_code == 200
     # the second guard: the SSH layer refuses too, whoever calls it
@@ -183,50 +183,50 @@ def test_nothing_connects_when_disabled():
             pass
     assert SSH == []
 
-def test_dataset_endpoint_403_disabled_403_not_allowed_503_unreachable():
+def test_kali_lab_endpoint_403_disabled_403_not_allowed_503_unreachable():
     setup_lab("false")
     rid = new_rule()
     for who in (A, ADMIN):
-        r = dataset(rid, who)
+        r = kali_lab(rid, who)
         assert r.status_code == 403
         assert r.json()["detail"] == "Lab testing is not enabled on this server"
-    assert audits("lab_denied")[-1] == {"environment": "dataset",
+    assert audits("lab_denied")[-1] == {"environment": "kali-lab",
                                         "reason": "Lab testing is not enabled on this server"}
     setup_lab("true", "admin", TIMEOUT)
-    r = dataset(rid, A)
+    r = kali_lab(rid, A)
     assert r.status_code == 403 and "administrators" in r.json()["detail"]
     assert "administrators" in audits("lab_denied")[-1]["reason"] and SSH == []
-    r = dataset(rid, ADMIN)
+    r = kali_lab(rid, ADMIN)
     assert r.status_code == 503 and "can't be reached" in r.json()["detail"] and SSH
-    assert audits("rule_validate_failed")[-1] == {"environment": "dataset",
+    assert audits("rule_validate_failed")[-1] == {"environment": "kali-lab",
                                                   "error": "unreachable"}
     setup_lab("true", "all", TIMEOUT)
-    r = dataset(rid, A)
+    r = kali_lab(rid, A)
     assert r.status_code == 503 and r.json()["detail"] == lab.MSG_UNREACHABLE
 
 # ── 2. checklist, approval, confidence ───────────────────────────────────────
-UNAVAILABLE = ("Not available on this server — Environment 1 only, "
+UNAVAILABLE = ("Not available on this server — static validation only, "
                "confidence capped at medium")
 
 def test_checklist_row_says_not_available():
     setup_lab("false")
     rid = new_rule()
-    row = dataset_row(rid)
+    row = kali_lab_row(rid)
     assert row["status"] == "warn" and row["reason"] == UNAVAILABLE
     setup_lab("true", "all")                # lab on, nothing known against it
-    assert "not run yet" in dataset_row(rid)["reason"] and SSH == []
+    assert "not run yet" in kali_lab_row(rid)["reason"] and SSH == []
     ANSWER["now"] = TIMEOUT
     status(A)                               # the check fails
-    assert dataset_row(rid)["reason"] == UNAVAILABLE
+    assert kali_lab_row(rid)["reason"] == UNAVAILABLE
 
 def store_result(rid, result):
     conn = main.get_db()
     rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rid,)).fetchone()
-    main.store_dataset_test(conn, rule, result, None)
+    main.store_kali_lab_test(conn, rule, result, None)
     conn.commit()
     conn.close()
 
-def test_stored_dataset_result_still_shows_with_the_lab_off():
+def test_stored_kali_lab_result_still_shows_with_the_lab_off():
     setup_lab("false")
     rid = new_rule()
     store_result(rid, {"status": "pass", "reason": "recall 80%", "dataset_family": "ZxLoader",
@@ -234,8 +234,8 @@ def test_stored_dataset_result_still_shows_with_the_lab_off():
                                    "fp_clean": 0, "fp_other": 0, "n_clean": 1500,
                                    "n_other": 120, "fpr_clean": 0.0, "fpr_other": 0.0}})
     v = client.post(f"/rules/{rid}/validate", headers=A).json()
-    assert v["dataset"]["status"] == "pass" and v["dataset"]["metrics"]["recall"] == 0.8
-    row = next(r for r in v["checklist"] if r["id"] == "dataset")
+    assert v["kali_lab"]["status"] == "pass" and v["kali_lab"]["metrics"]["recall"] == 0.8
+    row = next(r for r in v["checklist"] if r["id"] == "kali_lab")
     assert row["status"] == "pass" and row["reason"] == "recall 80%"
 
 def test_revalidate_and_approval_work_with_the_lab_off():
@@ -245,15 +245,15 @@ def test_revalidate_and_approval_work_with_the_lab_off():
     assert v.status_code == 200
     warn = {r["id"]: "Checked by hand; acceptable here." for r in v.json()["checklist"]
             if r["status"] == "warn"}
-    assert "dataset" in warn
-    without = {k: t for k, t in warn.items() if k != "dataset"}
+    assert "kali_lab" in warn
+    without = {k: t for k, t in warn.items() if k != "kali_lab"}
     r = client.post(f"/rules/{rid}/approve", headers=A,
                     json={"reviewed": True, "justifications": without})
-    assert r.status_code == 400 and "Tested on labelled dataset" in r.json()["detail"]
+    assert r.status_code == 400 and "Tested in Environment 1: Kali analysis lab" in r.json()["detail"]
     r = client.post(f"/rules/{rid}/approve", headers=A,
                     json={"reviewed": True, "justifications": warn})
     assert r.status_code == 200, r.text
-    assert audits("rule_approve")[-1]["warnings"]["dataset"] == UNAVAILABLE
+    assert audits("rule_approve")[-1]["warnings"]["kali_lab"] == UNAVAILABLE
 
 def test_confidence_is_never_high_without_a_lab_pass():
     setup_lab("false")
@@ -271,7 +271,7 @@ def test_confidence_is_never_high_without_a_lab_pass():
     try:
         v = client.post(f"/rules/{rid}/validate", headers=A).json()
         assert v["report"]["confidence"]["level"] == "medium", v["report"]["confidence"]
-        # the same rule reaches high once a dataset pass exists, so it really was the cap
+        # the same rule reaches high once a Kali lab pass exists, so it really was the cap
         store_result(rid, {"status": "pass", "reason": "ok", "metrics": None})
         v = client.post(f"/rules/{rid}/validate", headers=A).json()
         assert v["report"]["confidence"]["level"] == "high", v["report"]["confidence"]

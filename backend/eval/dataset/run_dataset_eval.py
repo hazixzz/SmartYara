@@ -1,14 +1,15 @@
-"""Evaluate generated rules on the labelled dataset in the Kali lab (Phase 3D).
+"""Evaluate generated rules on the labelled dataset in Environment 1: Kali
+analysis lab (Phase 3D).
 
 Run from backend/ after build_dataset.py (download, label check, clean set,
 split, artifacts):
   python eval/dataset/run_dataset_eval.py
   python eval/dataset/run_dataset_eval.py --configs gemini:structured:rag --repeat 3
-  python eval/dataset/run_dataset_eval.py --from eval/dataset/out/final [--recheck-env1]
+  python eval/dataset/run_dataset_eval.py --from eval/dataset/out/final [--recheck-static]
 
 For each family x input x config (x run):
   1. generate the rule with the normal pipeline (threat intel, tiers,
-     diversity, Environment 1) via eval/run_eval.py:run_one, at temperature 0
+     diversity, static validation) via eval/run_eval.py:run_one, at temperature 0
   2. scan it ON KALI with `yara -s` over the family's TEST samples, every
      other family's samples and the clean set (Windows + Linux)
   3. TP / FN / recall, FP on other families / clean files, precision, FP
@@ -20,16 +21,17 @@ the training samples), "report" = eval/dataset/reports/<family>.txt if you
 added a real report (Option A).
 
 Honest metrics: "raw" numbers count every generated rule. "Effective"
-numbers count a rule that Environment 1 FAILs (or that doesn't compile) as
+numbers count a rule that static validation FAILs (or that doesn't compile) as
 0 detections and 0 false positives, because the app cannot approve it.
 Macro averages always use the SAME families for every config and the
 reference; a family without a rule (or without a matching reference rule)
 counts as recall 0.
 
 --from DIR rebuilds DIR's results from its saved rules (rules/ + results.csv)
-with a fresh scan on Kali (no new rule generation). --recheck-env1 also re-runs
-Environment 1 on every rule with the current benign corpus (the artifact text
-comes from DIR/artifacts_used/).
+with a fresh scan on Kali (no new rule generation). --recheck-static also
+re-runs static validation on every rule with the current benign corpus (the
+artifact text comes from DIR/artifacts_used/). --recheck-env1 is a deprecated
+alias. Results saved before the rename (env1_* columns) still load.
 
 Outputs in eval/dataset/out/<timestamp>/ (git-ignored): results.csv,
 per_string_hits.csv, summary.md, rules/, artifacts_used/ and scan.json (scan
@@ -44,7 +46,7 @@ sys.path.insert(0, os.path.join(BACKEND, "eval"))
 sys.path.insert(0, HERE)
 import run_eval   # noqa: E402  (sets a temporary DB, then imports main)
 import dataset_lib as dl   # noqa: E402
-from validation import env1, kali, sample_scan   # noqa: E402
+from validation import kali, sample_scan, static_validation   # noqa: E402
 from intel.analyze import parse_rules   # noqa: E402
 
 main = run_eval.main
@@ -53,8 +55,8 @@ DEFAULT_CONFIGS = ["gemini:structured:rag", "gemini:structured:norag",
 CLEAN_SETS = ["clean:windows", "clean:linux"]
 
 RESULT_COLUMNS = [
-    "family", "input", "config", "run", "artifact", "generated_by", "compiled", "env1_status",
-    "env1_fails", "env1_status_before", "blocked", "confidence", "target_type", "target_family",
+    "family", "input", "config", "run", "artifact", "generated_by", "compiled", "static_status",
+    "static_fails", "static_status_before", "blocked", "confidence", "target_type", "target_family",
     "n_strong", "n_medium", "n_weak", "companion_rule", "n_test", "tp", "fn", "recall",
     "precision", "fp_other", "fp_clean", "n_other", "n_clean", "fpr_clean", "fpr_other",
     "eff_tp", "eff_recall", "eff_precision", "eff_fp_clean", "eff_fp_other",
@@ -84,11 +86,13 @@ def rule_strings(rule_text: str) -> list[dict]:
     return out
 
 def is_blocked(row: dict) -> bool:
-    """The app cannot approve this rule: it doesn't compile or Env1 FAILs it."""
+    """The app cannot approve this rule: it doesn't compile or static
+    validation FAILs it."""
     compiled = row.get("compiled")
     if isinstance(compiled, str):
         compiled = compiled == "True"
-    return (not compiled) or row.get("env1_status") == "fail"
+    status = row.get("static_status", row.get("env1_status"))   # old rows: env1_status
+    return (not compiled) or status == "fail"
 
 def effective(row: dict) -> dict:
     """Effective numbers: a blocked rule detects nothing and causes no false
@@ -206,7 +210,7 @@ def merge_clusters(rows: list[dict], hits: list[dict], tests: dict, others_of, n
                    ) -> list[dict]:
     """Rows with a "cluster" number (train-mode clusters) become ONE row per
     family x input x config x run, scored with group_metrics; effective
-    numbers use only the cluster rules Environment 1 lets through."""
+    numbers use only the cluster rules static validation lets through."""
     out, groups = [], defaultdict(list)
     for r in rows:
         if r.get("cluster"):
@@ -218,15 +222,15 @@ def merge_clusters(rows: list[dict], hits: list[dict], tests: dict, others_of, n
         allowed = [r for r in live if not is_blocked(r)]
         kw = dict(test=tests.get(fam, []), others=others_of(fam), n_clean=n_clean)
         raw, eff = group_metrics(hits, live, **kw), group_metrics(hits, allowed, **kw)
-        statuses = [r.get("env1_status") for r in rs]
+        statuses = [r.get("static_status") for r in rs]
         out.append({
             "family": fam, "input": inp, "config": cfg_name, "run": run,
             "artifact": "; ".join(r["artifact"] for r in rs),
             "generated_by": "; ".join(sorted({r["generated_by"] for r in rs})),
             "compiled": any(r["compiled"] for r in rs),
-            "env1_status": ("fail" if all(is_blocked(r) for r in rs) else
-                            "pass" if all(s == "pass" for s in statuses) else "warn"),
-            "env1_fails": f"{sum(1 for r in rs if is_blocked(r))} of {len(rs)} cluster rules blocked",
+            "static_status": ("fail" if all(is_blocked(r) for r in rs) else
+                              "pass" if all(s == "pass" for s in statuses) else "warn"),
+            "static_fails": f"{sum(1 for r in rs if is_blocked(r))} of {len(rs)} cluster rules blocked",
             "confidence": "; ".join(str(r.get("confidence")) for r in rs),
             "target_family": rs[0].get("target_family"), "target_type": rs[0].get("target_type"),
             "n_test": raw["n_positive"], "tp": raw["tp"], "fn": raw["fn"],
@@ -285,8 +289,8 @@ async def generate(jobs: list[dict], out_dir: str) -> list[dict]:
                      f"{'__run' + str(j['run']) if j['repeat'] > 1 else ''}.yar")
         with open(os.path.join(out_dir, "rules", rule_file), "w", encoding="utf-8") as f:
             f.write(r["rule_text"] + "\n")
-        print(f"      -> {r['generated_by']}, compiled={r['compiled']}, env1="
-              f"{r.get('env1_status')}, confidence={r.get('confidence')}, "
+        print(f"      -> {r['generated_by']}, compiled={r['compiled']}, static="
+              f"{r.get('static_status')}, confidence={r.get('confidence')}, "
               f"{r['latency_s']}s", flush=True)
         rows.append({"family": j["family"], "input": j["input"], "config": j["config"]["name"],
                      "run": j["run"], "artifact": art_name, "rule_file": rule_file,
@@ -320,19 +324,19 @@ def scan_on_kali(c, rows: list[dict], stamp: str) -> dict:
     print(f"[scan] done in {time.time() - started:.0f} s; files {scan['files']}", flush=True)
     return scan
 
-async def env1_for(row: dict, artifact_text: str) -> dict:
-    """Environment 1 again for a saved rule (current benign corpus, threat
-    intel from the providers), as the app runs it."""
+async def static_for(row: dict, artifact_text: str) -> dict:
+    """Static validation again for a saved rule (current benign corpus,
+    threat intel from the providers), as the app runs it."""
     indicators = main.extract_indicators_regex(artifact_text)
     intel = await main.analyze_rule(row["rule_text"], artifact_text=artifact_text,
                                     target_family=row.get("target_family") or None,
                                     ti_config=main.TI_CONFIG, ti_mode="network", ti_budget=30,
                                     corpus=main.BENIGN, benign_scan=True, indicators=indicators)
-    report = env1.run_env1(row["rule_text"], intel=intel, artifact_text=artifact_text,
-                           indicators=indicators,
-                           ti_providers=main.providers_status(main.TI_CONFIG))
-    return {"env1_status": report["overall"], "confidence": report["confidence"]["level"],
-            "env1_fails": "; ".join(c["id"] for c in report["checks"] if c["status"] == "fail"),
+    report = static_validation.run_static(row["rule_text"], intel=intel,
+                                          artifact_text=artifact_text, indicators=indicators,
+                                          ti_providers=main.providers_status(main.TI_CONFIG))
+    return {"static_status": report["overall"], "confidence": report["confidence"]["level"],
+            "static_fails": "; ".join(c["id"] for c in report["checks"] if c["status"] == "fail"),
             "benign_hits": len((intel.get("benign_scan") or {}).get("hits") or [])}
 
 # ── summary ──────────────────────────────────────────────────────────────────
@@ -351,13 +355,13 @@ def _mean(vals):
 def _ints(rows, key):
     return sum(int(float(r.get(key) or 0)) for r in rows)
 
-def env1_gate_lines(rows: list[dict], configs: list[str], inputs: list[str]) -> list[str]:
-    """Rules Environment 1 FAILs can't be approved in the app. This table
+def static_gate_lines(rows: list[dict], configs: list[str], inputs: list[str]) -> list[str]:
+    """Rules static validation FAILs can't be approved in the app. This table
     shows the numbers for the rules an analyst could actually approve, next
-    to the ones Env1 blocks."""
-    L = ["## Effect of the Environment 1 gate (FAIL = approval blocked in the app)", "",
-         "| Input | Config | Rules Env1 lets through | Their macro recall | Their FP clean + other | "
-         "Rules Env1 blocks | Their FP clean + other |", "|---|---|---|---|---|---|---|"]
+    to the ones static validation blocks."""
+    L = ["## Effect of the static validation gate (FAIL = approval blocked in the app)", "",
+         "| Input | Config | Rules static validation lets through | Their macro recall | "
+         "Their FP clean + other | Rules static validation blocks | Their FP clean + other |", "|---|---|---|---|---|---|---|"]
     for inp in inputs:
         for cfg_name in configs:
             rs = [r for r in rows if r["input"] == inp and r["config"] == cfg_name]
@@ -374,14 +378,14 @@ def overall_lines(rows, refs, families_by_input, configs, inputs, min_recall) ->
     """Macro averages over the SAME families for every config and for the
     reference, raw and effective."""
     L = ["## Overall (macro average over the same families for every row)", "",
-         "Raw = every generated rule. Effective = a rule Environment 1 FAILs counts as 0 "
+         "Raw = every generated rule. Effective = a rule static validation FAILs counts as 0 "
          "detections and 0 FP (the app cannot approve it). A family without a rule, or without "
          "a matching reference rule, counts as recall 0. Precision is averaged over the "
          "families where it is defined (at least one match). FPR = false-positive rate.", "",
          "| Input | Config | Families | Macro recall (raw) | Macro recall (effective) | "
          f"Families with eff. recall >= {min_recall:.0%} | Macro precision (raw) | "
          "Macro precision (effective) | FP clean (raw / eff.) | FP other families (raw / eff.) | "
-         "Mean FPR clean (raw) | Mean FPR other (raw) | Rules blocked by Env1 | "
+         "Mean FPR clean (raw) | Mean FPR other (raw) | Rules blocked by static validation | "
          "Families counted as 0 |", "|" + "---|" * 14]
     for inp in inputs:
         fams = families_by_input[inp]
@@ -445,7 +449,7 @@ def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_r
             continue
         L += [f"## Per family: input `{inp}`", "",
               "Each cell: recall raw (effective) / precision / FP clean+other / FPR clean. "
-              "**blocked** = Environment 1 FAIL.", "",
+              "**blocked** = static validation FAIL.", "",
               "| Family | " + " | ".join(c for c in configs) +
               " | Reference (all family rules) | Reference (best single rule) |",
               "|---|" + "---|" * (len(configs) + 2)]
@@ -475,7 +479,7 @@ def summarise(rows, refs, kinds, dataset_info, configs, inputs, args_text, min_r
                 cells += ["0% (no reference rule matched)", "0%"]
             L.append(f"| {fam} | " + " | ".join(cells) + " |")
         L.append("")
-    L += env1_gate_lines(rows, configs, inputs)
+    L += static_gate_lines(rows, configs, inputs)
     L += ["## Label-unconfirmed samples: included vs excluded", "",
           "| Input | Config | Macro recall (all test samples) | Macro recall (label-confirmed "
           "only) | FP other families (all / confirmed only) |", "|---|---|---|---|---|"]
@@ -581,7 +585,7 @@ def build_jobs(families, configs, inputs, repeat, train_mode: str = "k") -> list
 def load_saved(out_dir: str) -> list[dict]:
     """Rows of an earlier run, with their rule text (for --from)."""
     with open(os.path.join(out_dir, "results.csv"), encoding="utf-8") as f:
-        saved = list(csv.DictReader(f))
+        saved = [dl.upgrade_row(r) for r in csv.DictReader(f)]
     rows = []
     for r in saved:                 # a merged cluster row -> one row per cluster rule again
         files = r["rule_file"].split("; ")
@@ -679,8 +683,10 @@ def main_cli(argv=None):
     ap.add_argument("--out", default=None)
     ap.add_argument("--from", dest="from_dir", default=None,
                     help="rebuild an earlier run's results from its saved rules (rescan only)")
-    ap.add_argument("--recheck-env1", action="store_true",
-                    help="with --from: re-run Environment 1 with the current benign corpus")
+    ap.add_argument("--recheck-static", "--recheck-env1", dest="recheck_static",
+                    action="store_true",
+                    help="with --from: re-run static validation with the current benign "
+                         "corpus (--recheck-env1: deprecated alias)")
     ap.add_argument("--train-mode", choices=("k", "clusters"),
                     default=dl.train_mode(),
                     help="clusters (default): one rule per variant cluster of the training "
@@ -706,19 +712,19 @@ def main_cli(argv=None):
         out_dir = args.from_dir
         rows = load_saved(out_dir)
         configs = list(dict.fromkeys(r["config"] for r in rows))
-        if args.recheck_env1:
+        if args.recheck_static:
             for r in rows:
                 if not r["compiled"]:
                     continue
                 path = os.path.join(out_dir, "artifacts_used", r["artifact"])
                 with open(path, encoding="utf-8", errors="ignore") as f:
                     text = f.read()
-                new = asyncio.run(env1_for(r, text))
-                print(f"[env1] {r['rule_file']}: {r['env1_status']} -> {new['env1_status']} "
-                      f"(clean-corpus hits {new['benign_hits']}; {new['env1_fails'] or 'no fail'})",
-                      flush=True)
-                r["env1_status_before"] = r["env1_status"]
-                r.update(env1_status=new["env1_status"], env1_fails=new["env1_fails"],
+                new = asyncio.run(static_for(r, text))
+                print(f"[static] {r['rule_file']}: {r['static_status']} -> "
+                      f"{new['static_status']} (clean-corpus hits {new['benign_hits']}; "
+                      f"{new['static_fails'] or 'no fail'})", flush=True)
+                r["static_status_before"] = r["static_status"]
+                r.update(static_status=new["static_status"], static_fails=new["static_fails"],
                          confidence=new["confidence"])
         scan = scan_on_kali(c, rows, stamp)
     else:

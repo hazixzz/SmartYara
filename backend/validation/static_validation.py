@@ -1,9 +1,10 @@
-"""Validation Environment 1: static validation inside SmartYARA.
+"""Static validation (inside SmartYARA). Not an environment: the
+environments are test VMs (see validation/environments.py).
 
-run_env1() checks one rule version (all the YARA rules in it, e.g. a binary
+run_static() checks one rule version (all the YARA rules in it, e.g. a binary
 rule and its companion ransom-note rule) and returns a structured report:
 
-  {"environment": "env1", "overall": "pass" | "warn" | "fail",
+  {"environment": "static", "overall": "pass" | "warn" | "fail",
    "checks": [{"id", "name", "status", "reason", "details"}],
    "rules":  [{"name", "label", "target_type", "status", "checks": [...]}],
    "confidence": {"level", "reason"}, "checklist": [...]}
@@ -13,10 +14,13 @@ the Phase 2C analysis (intel.analyze.analyze_rule output: tiers, threat
 intel, benign scan, ATT&CK) instead of recomputing it.
 
 checklist_rows() turns a report into the analyst's automated review
-checklist. Environment 2 (the Wazuh SIEM lab: Ubuntu + Kali, Phase 3B)
-reports in the same shape with environment "wazuh-ubuntu" / "wazuh-kali";
-its result is passed in as `lab` and feeds the "Tested in SIEM lab" row and
-the confidence.
+checklist. Two rows come from the test environments:
+  "Tested in Environment 1: Kali analysis lab"   the latest labelled-dataset
+      test of this exact rule text (environment 'kali-lab'), passed in as
+      `kali_lab`
+  "Tested in Environment 2: Ubuntu SIEM (Wazuh)" Phase 3B, not run yet; its
+      result (environment 'ubuntu-siem') will be passed in as `siem`
+Both also feed the confidence.
 """
 import re
 from typing import Optional
@@ -25,6 +29,7 @@ import rule_builder as rb
 from intel.classify import brittle_reason
 from intel.confidence import calibrate
 from intel.filetype import TYPE_GUARDS, guard_in_condition
+from validation.environments import (ROW_KALI_LAB, ROW_LABELS, ROW_UBUNTU_SIEM, STATIC)
 from yara_safe import INCLUDE_MESSAGE, clean_error, has_include, safe_compile, yara_x_compiler
 
 REQUIRED_META = ("description", "author", "date", "generated_by", "threat_level",
@@ -397,13 +402,14 @@ def _self_check(rule_text: str, artifact_text: str) -> dict:
                   {"matched": matched})
 
 # ── The whole report ─────────────────────────────────────────────────────────
-def run_env1(rule_text: str, *, intel: dict, artifact_text: str = "",
-             indicators: Optional[list[dict]] = None, lab: Optional[dict] = None,
-             ti_providers: Optional[dict] = None, dataset: Optional[dict] = None) -> dict:
+def run_static(rule_text: str, *, intel: dict, artifact_text: str = "",
+               indicators: Optional[list[dict]] = None, siem: Optional[dict] = None,
+               ti_providers: Optional[dict] = None, kali_lab: Optional[dict] = None) -> dict:
     """intel: intel.analyze.analyze_rule() output for this rule text.
-    lab: a later SIEM-lab result {"status": "pass"|"fail", ...} or None.
-    dataset: the latest labelled-dataset test of this exact rule text
-    (validation.sample_scan.dataset_test) or None."""
+    siem: a later Environment 2 (Ubuntu SIEM) result {"status": "pass"|"fail",
+    ...} or None (Phase 3B).
+    kali_lab: the latest Environment 1 (Kali analysis lab) labelled-dataset
+    test of this exact rule text (validation.sample_scan.dataset_test) or None."""
     family = (intel.get("target_family") or {}).get("name")
     checks = []
     py_status, py_reason = compile_yara_python(rule_text)
@@ -478,7 +484,7 @@ def run_env1(rule_text: str, *, intel: dict, artifact_text: str = "",
     checks.append(merged("file_type", "File-type targeting"))
     checks.append(merged("robustness", "Robustness to variants"))
 
-    # confidence, from everything above (and the lab, once there is one)
+    # confidence, from everything above and the environment tests
     failed = [c["name"] for c in checks if c["status"] == "fail"]
     main_strings = by_rule.get(rules[0]["name"], []) if rules else []
     level, reason = calibrate(
@@ -487,20 +493,20 @@ def run_env1(rule_text: str, *, intel: dict, artifact_text: str = "",
                         if (s.get("ti") or {}).get("verdict") == "verified_family"),
         benign_hits=len(hits) if scan.get("available") else None,
         static_ok=not failed, static_problems=failed,
-        lab_passed=None if not lab else lab.get("status") == "pass",
-        dataset_status=(dataset or {}).get("status"))
+        siem_passed=None if not siem else siem.get("status") == "pass",
+        kali_lab_status=(kali_lab or {}).get("status"))
     checks.append(_check("confidence", "Calibrated confidence", "info", reason,
                          {"level": level}))
     checks.append(_self_check(rule_text, artifact_text))
     overall = worst(c["status"] for c in checks)
-    report = {"environment": "env1", "overall": overall, "checks": checks, "rules": rules,
+    report = {"environment": STATIC, "overall": overall, "checks": checks, "rules": rules,
               "confidence": {"level": level, "reason": reason},
               "detected_techniques": (intel.get("mitre") or []),
               "observed_behaviours": (intel.get("observed") or [])}
-    if dataset:
-        report["dataset"] = {k: dataset.get(k) for k in ("status", "reason", "dataset_family",
-                                                         "validation_id", "created")}
-    report["checklist"] = checklist_rows(report, lab=lab, dataset=dataset)
+    if kali_lab:
+        report["kali_lab"] = {k: kali_lab.get(k) for k in ("status", "reason", "dataset_family",
+                                                           "validation_id", "created")}
+    report["checklist"] = checklist_rows(report, siem=siem, kali_lab=kali_lab)
     return report
 
 # ── The automated review checklist ───────────────────────────────────────────
@@ -519,32 +525,34 @@ CHECKLIST = [
     ("file_type", "Correct file-type targeting & encoding",
      [("file_type", None), ("lint", ("encoding",))]),
 ]
-LAB_ROW = ("siem_lab", "Tested in SIEM lab (Ubuntu + Kali)")
-DATASET_ROW = ("dataset", "Tested on labelled dataset")
+SIEM_ROW = (ROW_UBUNTU_SIEM, ROW_LABELS[ROW_UBUNTU_SIEM])
+KALI_LAB_ROW = (ROW_KALI_LAB, ROW_LABELS[ROW_KALI_LAB])
+KALI_LAB_NOT_RUN = "not run yet (Test in Kali analysis lab)"
+SIEM_NOT_RUN = "not run yet (Environment 2: Ubuntu SIEM (Wazuh), Phase 3B)"
 
-def dataset_row(dataset: Optional[dict]) -> dict:
-    """The "Tested on labelled dataset" row from a sample_scan.dataset_test()
-    result (pass / warn / fail), or warn when it was never run."""
+def kali_lab_row(dataset: Optional[dict]) -> dict:
+    """The "Tested in Environment 1: Kali analysis lab" row from a
+    sample_scan.dataset_test() result (pass / warn / fail), or warn when it
+    was never run."""
     if not dataset:
-        return {"id": DATASET_ROW[0], "label": DATASET_ROW[1], "status": "warn",
-                "reason": "not run yet (Re-test on the labelled dataset in the Kali lab)",
-                "details": []}
+        return {"id": KALI_LAB_ROW[0], "label": KALI_LAB_ROW[1], "status": "warn",
+                "reason": KALI_LAB_NOT_RUN, "details": []}
     m = dataset.get("metrics") or {}
-    details = [{"status": dataset.get("status"), "check": "dataset",
+    details = [{"status": dataset.get("status"), "check": "labelled dataset",
                 "reason": dataset.get("reason", "")}]
     if dataset.get("confirmed_only"):
         c = dataset["confirmed_only"]
         details.append({"status": "info", "check": "label-confirmed samples only",
                         "reason": f"recall {c['recall']:.0%} ({c['tp']}/{c['n_positive']})"
                         if c.get("recall") is not None else "no confirmed samples"})
-    return {"id": DATASET_ROW[0], "label": DATASET_ROW[1],
+    return {"id": KALI_LAB_ROW[0], "label": KALI_LAB_ROW[1],
             "status": dataset.get("status") or "warn",
             "reason": (dataset.get("reason") or "")[:600], "details": details,
             "metrics": {k: m.get(k) for k in ("tp", "fn", "recall", "precision", "fp_clean",
                                               "fp_other", "n_positive", "n_other", "n_clean")}}
 
-def checklist_rows(report: dict, lab: Optional[dict] = None,
-                   dataset: Optional[dict] = None) -> list[dict]:
+def checklist_rows(report: dict, siem: Optional[dict] = None,
+                   kali_lab: Optional[dict] = None) -> list[dict]:
     """[{"id", "label", "status", "reason", "details"}] for the analyst."""
     checks = {c["id"]: c for c in report["checks"]}
     rows = []
@@ -567,15 +575,15 @@ def checklist_rows(report: dict, lab: Optional[dict] = None,
                      "reason": "; ".join(p[1] for p in shown)[:600],
                      "details": [{"status": p[0], "check": p[2], "reason": p[1]}
                                  for p in parts]})
-    rows.append(dataset_row(dataset))
-    if lab:
-        rows.append({"id": LAB_ROW[0], "label": LAB_ROW[1],
-                     "status": "pass" if lab.get("status") == "pass" else "fail",
-                     "reason": lab.get("reason") or f"lab result: {lab.get('status')}",
+    rows.append(kali_lab_row(kali_lab))
+    if siem:
+        rows.append({"id": SIEM_ROW[0], "label": SIEM_ROW[1],
+                     "status": "pass" if siem.get("status") == "pass" else "fail",
+                     "reason": siem.get("reason") or f"SIEM result: {siem.get('status')}",
                      "details": []})
     else:
-        rows.append({"id": LAB_ROW[0], "label": LAB_ROW[1], "status": "warn",
-                     "reason": "not run yet (Environment 2, Phase 3B)", "details": []})
+        rows.append({"id": SIEM_ROW[0], "label": SIEM_ROW[1], "status": "warn",
+                     "reason": SIEM_NOT_RUN, "details": []})
     return rows
 
 def checklist_status(rows: list[dict]) -> str:

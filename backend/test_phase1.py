@@ -38,7 +38,7 @@ GOOD_RULE = '''rule Test_Rule {
 }'''
 EDITED_RULE = GOOD_RULE.replace('$a\n}', '$a and filesize < 1MB\n}')
 BAD_RULE = 'rule Broken { condition: $missing }'
-# Phase 3A: the manual 6-item checklist became an automated one (Environment 1);
+# Phase 3A: the manual 6-item checklist became an automated one (static validation);
 # approving needs "reviewed" plus a justification for every WARN row
 JUSTIFICATION = "Reviewed by the test analyst: acceptable for this test rule."
 

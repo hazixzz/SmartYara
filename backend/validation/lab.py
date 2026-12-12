@@ -1,7 +1,8 @@
 """The lab switch: one place that decides whether lab testing may be used.
 
-Used by the labelled dataset on Kali (Phase 3D) and meant for the Wazuh SIEM
-lab (Phase 3B) too: every lab endpoint asks denied_reason() first.
+Used by Environment 1: Kali analysis lab (labelled dataset, Phase 3D) and
+meant for Environment 2: Ubuntu SIEM (Wazuh) (Phase 3B) too: every lab
+endpoint asks denied_reason() first.
 
 Settings (backend/.env):
   LAB_ENABLED=false   default; no SSH/lab connection is ever attempted
@@ -20,7 +21,7 @@ CACHE_SECONDS = 60
 MSG_DISABLED = "Lab testing is not enabled on this server"
 MSG_NOT_ALLOWED = "Lab testing is limited to administrators on this server"
 MSG_UNREACHABLE = "The test lab can't be reached right now. Please try again later."
-MSG_ROW_UNAVAILABLE = ("Not available on this server — Environment 1 only, "
+MSG_ROW_UNAVAILABLE = ("Not available on this server — static validation only, "
                        "confidence capped at medium")
 
 _lock = threading.Lock()

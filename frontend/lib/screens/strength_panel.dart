@@ -93,7 +93,7 @@ class StrengthPanel extends StatelessWidget {
           ]),
           const SizedBox(height: 8),
           Wrap(spacing: 8, runSpacing: 8, children: [
-            // "low (estimated)" until a dataset/lab test measures it ("low (tested)")
+            // "low (estimated)" until a Kali analysis lab test measures it ("low (tested)")
             _badge('FP risk: ${intel['fp_risk_label'] ?? intel['fp_risk'] ?? '?'}',
                 levelColor(intel['fp_risk']), intel['fp_risk_reason']),
             _badge('Confidence: ${intel['confidence'] ?? '?'}',

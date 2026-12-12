@@ -12,7 +12,8 @@ Two ways:
 Samples never leave the Kali VM and are never executed. compute_metrics()
 and dataset_status() are shared with eval/dataset/run_dataset_eval.py.
 
-Checklist row "Tested on labelled dataset":
+Environment 1: Kali analysis lab (environment key 'kali-lab').
+Checklist row "Tested in Environment 1: Kali analysis lab":
   pass  recall >= DATASET_MIN_RECALL (default 0.7), 0 FP on clean files and
         0 FP on other families
   warn  not run, no samples for the family, recall below the threshold, or
@@ -190,6 +191,7 @@ def dataset_test(rule_text: str, family: Optional[str], cfg=None,
     any rule matching a clean file or another family counts as a false
     positive. Raises kali.LabError (e.g. KaliUnreachable) on lab problems."""
     from validation import kali
+    from validation.environments import KALI_LAB
     if has_include(rule_text):
         # the yara command line on Kali has no switch to turn includes off
         raise ValueError(INCLUDE_MESSAGE)
@@ -199,7 +201,7 @@ def dataset_test(rule_text: str, family: Optional[str], cfg=None,
     fams = dataset_families(manifest)
     target = match_family(family, list(fams))
     names = rule_names(rule_text)
-    report = {"environment": "dataset", "family": family, "dataset_family": target,
+    report = {"environment": KALI_LAB, "family": family, "dataset_family": target,
               "families": {f: len(v) for f, v in fams.items()}, "main_rule": names[:1],
               "min_recall": min_recall}
     if not target:

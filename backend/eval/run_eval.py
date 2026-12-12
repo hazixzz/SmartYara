@@ -44,7 +44,7 @@ sys.path.insert(0, BACKEND)
 import main   # noqa: E402
 import yara   # noqa: E402
 from yara_safe import safe_compile   # noqa: E402
-from validation import env1   # noqa: E402
+from validation import static_validation   # noqa: E402
 
 DEFAULT_CONFIGS = ["gemini:structured:rag", "gemini:raw:norag",
                    "ollama:structured:rag", "ollama:raw:norag", "template"]
@@ -88,7 +88,7 @@ def parse_config(name: str) -> dict:
 
 # the rule without its file-type checks, to test whether the strings part
 # matches a text artifact (a PE rule can't match a text report)
-strip_type_guards = env1.strip_type_guards
+strip_type_guards = static_validation.strip_type_guards
 
 def read_text_files(folder: str) -> dict[str, bytes]:
     files = {}
@@ -137,20 +137,21 @@ async def run_one(artifact: str, data: bytes, config: dict, use_nlp: bool) -> di
                                         indicators=indicators)
         tiers = [s["tier"] for s in intel["strings"]]
         verdicts = [(s.get("ti") or {}) for s in intel["strings"]]
-        # Environment 1, exactly as the app runs it after generation
-        report = env1.run_env1(rule_text, intel=intel, artifact_text=text,
-                               indicators=indicators,
-                               ti_providers=main.providers_status(main.TI_CONFIG))
+        # static validation, exactly as the app runs it after generation
+        report = static_validation.run_static(rule_text, intel=intel, artifact_text=text,
+                                              indicators=indicators,
+                                              ti_providers=main.providers_status(main.TI_CONFIG))
         statuses = [c["status"] for c in report["checks"]]
         x_check = next(c for c in report["checks"] if c["id"] == "compile_yara_x")
         # every text string of the PE / ransom-note rules carries "wide"
         wide_types = {b["name"] for b in intel["blocks"]
                       if b["target_type"] in ("windows_pe", "ransom_note")}
-        text_lines = [line for name, block in env1.split_rules(rule_text) if name in wide_types
+        text_lines = [line for name, block in static_validation.split_rules(rule_text)
+                      if name in wide_types
                       for line in block.splitlines()
                       if line.strip().startswith("$") and '= "' in line]
-        strength_env1 = {
-            "env1_status": report["overall"], "n_pass": statuses.count("pass"),
+        strength_static = {
+            "static_status": report["overall"], "n_pass": statuses.count("pass"),
             "n_warn": statuses.count("warn"), "n_fail": statuses.count("fail"),
             "yara_x_ok": x_check["status"] == "pass",
             "benign_hits": len((intel.get("benign_scan") or {}).get("hits") or []),
@@ -159,10 +160,10 @@ async def run_one(artifact: str, data: bytes, config: dict, use_nlp: bool) -> di
             "companion_rule": len(intel["blocks"]) > 1,
             "detected_techniques": " ".join(t["id"] for t in intel["mitre"]),
             "observed_behaviours": " ".join(t["id"] for t in intel.get("observed") or []),
-            "env1_fails": "; ".join(c["id"] for c in report["checks"] if c["status"] == "fail")}
+            "static_fails": "; ".join(c["id"] for c in report["checks"] if c["status"] == "fail")}
         strength = {"target_family": family.get("name") or "",
                     "target_type": intel["target_type"],
-                    "confidence": report["confidence"]["level"], **strength_env1,
+                    "confidence": report["confidence"]["level"], **strength_static,
                     "fp_risk": intel["fp_risk"], "n_strong": tiers.count("strong"),
                     "n_medium": tiers.count("medium"), "n_weak": tiers.count("weak"),
                     "mitre_techniques": " ".join(t["id"] for t in intel["mitre"]),
@@ -209,7 +210,7 @@ COLUMNS = ["artifact", "config", "run", "generated_by", "compiled", "repaired", 
            "condition_type", "n_required", "rag_sources", "target_family", "target_type",
            "confidence", "fp_risk", "n_strong", "n_medium", "n_weak", "mitre_techniques",
            "ti_checked", "ti_malicious", "ti_verified", "ti_known_benign", "tightened",
-           "env1_status", "n_pass", "n_warn", "n_fail", "env1_fails", "yara_x_ok",
+           "static_status", "n_pass", "n_warn", "n_fail", "static_fails", "yara_x_ok",
            "benign_hits", "n_strong_medium", "has_wide", "companion_rule",
            "detected_techniques", "observed_behaviours",
            "self_match", "core_match",
@@ -331,17 +332,17 @@ def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples:
         if has_samples:
             line += f" {_pct([r['detection_hit'] for r in rs])} |"
         lines.append(line)
-    # Environment 1 (static validation), per configuration
-    lines += ["", "**Environment 1 (static validation)**", "",
-              "| Config | Env1 pass / warn / fail | Checks pass / warn / fail (avg) | YARA-X ok | "
+    # static validation, per configuration
+    lines += ["", "**Static validation (inside SmartYARA)**", "",
+              "| Config | Static pass / warn / fail | Checks pass / warn / fail (avg) | YARA-X ok | "
               "Clean-file hits | TI-verified strings | Strong+medium (avg) | ascii wide on PE text | "
               "Companion note rule | Confidence high / med / low | Detected / observed techniques (avg) |",
               "|---|---|---|---|---|---|---|---|---|---|---|"]
     for config in configs:
-        rs = [r for r in rows if r["config"] == config["name"] and r.get("env1_status")]
+        rs = [r for r in rows if r["config"] == config["name"] and r.get("static_status")]
         if not rs:
             continue
-        st = [r["env1_status"] for r in rs]
+        st = [r["static_status"] for r in rs]
         conf = [r.get("confidence") for r in rs]
         count = lambda v: len(str(v).split()) if v else 0
         lines.append(
@@ -375,8 +376,9 @@ def summarise(rows: list[dict], configs: list[dict], n_benign: int, has_samples:
         "for a Windows/Linux binary has a file-type check, so it can't match a text report: "
         "**Strings match** tests the same rule without the file-type check.",
         "- **False positives**: matches on the clean files; lower is better.",
-        "- **Environment 1**: the app's static validation (validation/env1.py) of each rule. "
-        "A rule never reaches high confidence before a SIEM-lab test (Phase 3B), so high is "
+        "- **Static validation**: the app's static checks (validation/static_validation.py) "
+        "of each rule. A rule never reaches high confidence before a passing environment test "
+        "(Environment 1: Kali analysis lab, or Environment 2: Ubuntu SIEM), so high is "
         "always 0 here. Detected techniques have evidence in the rule; observed behaviours "
         "only in the artifact.",
     ]
