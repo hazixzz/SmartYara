@@ -51,12 +51,18 @@ def _clean(value: str, kind: str) -> tuple[str | None, str | None]:
     return v, None
 
 def extract_candidates(artifact_text: str, indicators: list[dict]) -> list[dict]:
-    """[{"value", "kind", "source", "note"}], de-duplicated (case-insensitive),
-    in the order found. source: "indicator" or "artifact"."""
+    """[{"value", "kind", "source", "note", "context"}], de-duplicated
+    (case-insensitive), in the order found. source: "indicator" or
+    "artifact"; context: the NLP stage's label for an indicator
+    (malicious / benign / unclear), None for artifact matches."""
     text = artifact_text or ""
     raw: list[tuple[str, str]] = []
+    contexts = {}
     for ind in indicators or []:
         raw.append((str(ind.get("value", "")), "indicator"))
+        if ind.get("context"):
+            contexts.setdefault(str(ind.get("value", "")).strip().strip('"').lower(),
+                                ind["context"])
     # hashes: never rule strings, but threat intel can tie them to a family
     raw += [(m.group(0), "artifact") for m in _HASH.finditer(text)]
     raw += [(m.group(0), "artifact") for m in _ONION.finditer(text)]
@@ -94,5 +100,6 @@ def extract_candidates(artifact_text: str, indicators: list[dict]) -> list[dict]
         if key in seen:
             continue
         seen.add(key)
-        out.append({"value": cleaned, "kind": kind, "source": source, "note": note})
+        out.append({"value": cleaned, "kind": kind, "source": source, "note": note,
+                    "context": contexts.get(value.strip().strip('"').lower())})
     return out

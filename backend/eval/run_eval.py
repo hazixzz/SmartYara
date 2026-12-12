@@ -110,8 +110,10 @@ def read_all_files(folder: str) -> dict[str, bytes]:
 
 async def run_one(artifact: str, data: bytes, config: dict, use_nlp: bool) -> dict:
     text = data.decode("utf-8", errors="ignore")
-    indicators = (await main.extract_indicators_nlp(text) if use_nlp
-                  else main.extract_indicators_regex(text))
+    # use_nlp: the app's NLP stage (NLP_MODE, default spacy = spaCy merged with
+    # regex), with the same indicators handed to generation as in an upload
+    indicators = (main.nlp_stage.for_generation(await main.extract_indicators_nlp(text))
+                  if use_nlp else main.extract_indicators_regex(text))
     started = time.time()
     if config["provider"] == "template":
         techniques = [t["id"] for t in main.rag_kb.match_attack(indicators, text)]
@@ -409,8 +411,8 @@ def main_cli(argv=None):
     p.add_argument("--configs", help="comma-separated configurations (see above)")
     p.add_argument("--out", help="output folder (default eval/out/<timestamp>)")
     p.add_argument("--use-nlp", action="store_true",
-                   help="extract indicators with Google NLP as the app does (default: regex, "
-                        "which is deterministic)")
+                   help="extract indicators with the app's NLP stage (NLP_MODE; default "
+                        "spaCy merged with regex) instead of the regex extractor alone")
     p.add_argument("--dry-run", action="store_true",
                    help="use 2 built-in artifacts and 2 benign files")
     p.add_argument("--temperature", type=float, default=0.0,

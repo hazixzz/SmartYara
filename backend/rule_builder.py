@@ -948,6 +948,21 @@ def select_diverse(model: list[dict], spare: list[dict], *, min_sm: int, max_str
         take(s) if usable(s) else cap_out(s)
     return chosen, left_out
 
+def benign_context_values(indicators, candidates=None) -> set:
+    """Values the NLP stage labelled benign-context (lower case)."""
+    out = {str(i.get("value", "")).strip().lower() for i in indicators or []
+           if i.get("context") == "benign"}
+    out |= {str(c.get("value", "")).strip().lower() for c in candidates or []
+            if c.get("context") == "benign"}
+    return {v for v in out if v}
+
+def benign_context(value: str, benign_values: set) -> bool:
+    """The string is a benign-context indicator, or part of one / contains one
+    ("svchost.exe" and "C:\\Windows\\System32\\svchost.exe")."""
+    v = (value or "").strip().lower()
+    return any(v == b or (len(b) >= 4 and len(v) >= 4 and (b in v or v in b))
+               for b in benign_values)
+
 def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_text: str, *,
                  notes: list[str], n_dropped: int, total: int, fallback_name: str, date: str,
                  generated_by: str, assess=None, map_mitre=None, exclude_values=(),
@@ -1013,6 +1028,8 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
                      "value": c["value"], "string_type": "text", "source": c["source"]})
 
     # 2. classify, drop what can't work, tier the rest
+    # (an indicator the report calls legitimate / benign is never strong)
+    benign_values = benign_context_values(indicators, candidates)
     infos = (assess or default_assess)(
         [{"value": s["value"], "string_type": s["string_type"]} for s in pool])
     excluded = {str(v).lower() for v in exclude_values}
@@ -1041,6 +1058,9 @@ def build_tiered(spec: dict, kept: list[dict], indicators: list[dict], artifact_
                 notes.append(f"dropped {s['value'][:40]!r}: {drop}")
             continue
         tier, why = tier_for(s["value"], kind, ti_verdict=verdict, benign_hits=hits)
+        if tier == "strong" and benign_context(s["value"], benign_values):
+            tier, why = "medium", (f"{why}; capped at medium: the report mentions it in a "
+                                   f"benign context (NLP)")
         rated.append(dict(s, kind=kind, tier=tier, tier_reason=why, benign_hits=hits,
                           ti=info.get("ti")))
 

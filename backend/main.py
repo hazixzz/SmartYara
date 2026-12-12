@@ -16,6 +16,8 @@ from typing import NamedTuple
 from fastapi import BackgroundTasks
 import rule_builder
 from rag import kb as rag_kb
+import nlp as nlp_stage
+from nlp import patterns as _nlp_patterns, regex_extractor   # noqa: F401
 from intel import attack as attack_intel
 from intel.analyze import analyze_rule, resolve_family
 from intel.candidates import extract_candidates
@@ -101,6 +103,7 @@ GEMINI_TIMEOUT  = float(os.getenv("GEMINI_TIMEOUT", "90"))
 GEMINI_TOTAL_BUDGET = float(os.getenv("GEMINI_TOTAL_BUDGET", "90"))
 # Optional second Gemini model tried if GEMINI_MODEL fails (e.g. gemini-3.5-flash)
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "")
+# Optional, used only with NLP_MODE=spacy+gcp (sent in a header, never the URL)
 GCP_NLP_API_KEY = os.getenv("GCP_NLP_API_KEY", "")
 
 # Local Ollama model, tried after Gemini and before the template rule
@@ -271,9 +274,19 @@ USER_MIGRATIONS = {
 ARTIFACT_MIGRATIONS = {
     "injection_suspected": "INTEGER DEFAULT 0",
     "injection_matches":   "TEXT",              # JSON list of matched phrases
+    # Phase 2D: the NLP stage
+    "nlp_entities":        "TEXT",              # JSON: families, actors, organisations, products
+    "nlp_mode":            "TEXT",              # spacy | regex | spacy+gcp (regex = fallback)
+}
+# Phase 2D: which extractor found an indicator, and its sentence context
+INDICATOR_MIGRATIONS = {
+    "found_by": "TEXT",                         # nlp | regex | both
+    "context":  "TEXT",                         # malicious | benign | unclear
+    "cue":      "TEXT",                         # the word that decided the context
+    "defanged": "INTEGER DEFAULT 0",            # written defanged in the report
 }
 COLUMN_MIGRATIONS = {"users": USER_MIGRATIONS, "yara_rules": YARA_RULE_MIGRATIONS,
-                     "artifacts": ARTIFACT_MIGRATIONS}
+                     "artifacts": ARTIFACT_MIGRATIONS, "indicators": INDICATOR_MIGRATIONS}
 NEWER_TABLES = {"rule_versions", "audit_logs", "ti_cache", "benign_cache", "rule_validations"}
 
 def _backup_before_migration(conn):
@@ -803,83 +816,22 @@ def change_password(req: ChangePasswordRequest, request: Request,
 def me(user=Depends(get_current_user)):
     return user
 
-# ── NLP: extract indicators via Google Cloud NLP ──────────────────────────────
-# Registry key: full root name or short form (HKLM\ etc.), then the path up to
-# whitespace, a quote or <>. Short forms need the backslash so "HKU" alone isn't a key.
-REGISTRY_KEY_RE = re.compile(
-    r'\b(?:HKEY_[A-Z_]+(?:\\[^\s"\'<>]*)?'
-    r'|HK(?:LM|CU|CR|CC|U)\\[^\s"\'<>]*)',
-    re.I)
+# ── NLP: indicator extraction (backend/nlp/: local spaCy + regex, merged) ─────
+# NLP_MODE=spacy (default) | regex | spacy+gcp; see nlp/__init__.py
+REGISTRY_KEY_RE = nlp_stage.patterns.REGISTRY_KEY_RE
+find_registry_keys = nlp_stage.patterns.find_registry_keys
+extract_indicators_regex = regex_extractor.extract
 
-def find_registry_keys(text: str) -> list[str]:
-    # drop sentence punctuation that the path pattern swallows ("...\Run.")
-    return [m.group().rstrip('.,;:)') for m in REGISTRY_KEY_RE.finditer(text)]
+async def extract_artifact(text: str) -> dict:
+    """The NLP stage for one artifact: {"indicators" (each with found_by,
+    context, cue, defanged), "entities" (families, actors, organisations,
+    products), "mode", "fallback"}. Never raises: without spaCy it is the
+    regex extractor, with a log line."""
+    return await nlp_stage.extract(text, gcp_key=GCP_NLP_API_KEY, log=log_line)
 
 async def extract_indicators_nlp(text: str) -> list[dict]:
-    """Call Google Cloud Natural Language API to extract named entities,
-    then map them to malware indicator types."""
-    if not GCP_NLP_API_KEY:
-        return extract_indicators_regex(text)   # fallback
-
-    url = f"https://language.googleapis.com/v1/documents:analyzeEntities?key={GCP_NLP_API_KEY}"
-    body = {"document": {"type": "PLAIN_TEXT", "content": text[:5000]},
-            "encodingType": "UTF8"}
-    try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            r = await client.post(url, json=body)
-    except httpx.HTTPError:   # timeout / network error
-        return extract_indicators_regex(text)
-    if r.status_code != 200:
-        return extract_indicators_regex(text)   # fallback on error
-
-    entities = r.json().get("entities", [])
-    indicators = []
-    for ent in entities:
-        name = ent.get("name", "")
-        etype = ent.get("type", "OTHER")
-        # Map GCP entity types → malware indicator types
-        if re.match(r'\d{1,3}(\.\d{1,3}){3}', name):
-            indicators.append({"type": "ip_address", "value": name})
-        elif re.match(r'https?://', name):
-            indicators.append({"type": "url", "value": name})
-        elif REGISTRY_KEY_RE.match(name):
-            continue   # added below from the raw text, where the full path is intact
-        elif re.match(r'.*\.(exe|dll|sys|bat|ps1|vbs)$', name, re.I):
-            indicators.append({"type": "file", "value": name})
-        elif etype in ("OTHER", "UNKNOWN") and len(name) > 4:
-            indicators.append({"type": "string", "value": name})
-    # GCP entities often split a key at its backslashes, so take keys from the text
-    for key in dict.fromkeys(find_registry_keys(text)):
-        indicators.append({"type": "registry_key", "value": key})
-    return indicators or extract_indicators_regex(text)
-
-def extract_indicators_regex(text: str) -> list[dict]:
-    """Regex-based fallback indicator extractor."""
-    indicators = []
-    patterns = [
-        ("ip_address",   r'\b\d{1,3}(?:\.\d{1,3}){3}\b'),
-        ("domain",       r'\b(?:[a-zA-Z0-9-]+\.)+(?:com|net|org|ru|cn|io|cc|top|xyz)\b'),
-        ("url",          r'https?://[^\s"\'<>]+'),
-        ("file_path",    r'[A-Za-z]:\\[^\s"\'<>]+'),
-        ("api_import",   r'\b(?:CreateProcess|WriteFile|RegSetValue|VirtualAlloc|'
-                         r'InternetOpen|LoadLibrary|GetProcAddress|ShellExecute|'
-                         r'WinExec|URLDownloadToFile)\b'),
-        ("file",         r'\b\w+\.(?:exe|dll|sys|bat|ps1|vbs|tmp)\b'),
-    ]
-    for itype, pattern in patterns:
-        for m in re.finditer(pattern, text):
-            indicators.append({"type": itype, "value": m.group()})
-    for key in find_registry_keys(text):
-        indicators.append({"type": "registry_key", "value": key})
-    # deduplicate
-    seen = set()
-    unique = []
-    for ind in indicators:
-        key = (ind["type"], ind["value"])
-        if key not in seen:
-            seen.add(key)
-            unique.append(ind)
-    return unique
+    """The indicators of extract_artifact() (kept for the evaluation scripts)."""
+    return (await extract_artifact(text))["indicators"]
 
 # ── Prompt injection (misuse case: Extract Indicators → prompt injection) ────
 # Phrases that try to turn artifact text into instructions for the LLM. The
@@ -1193,8 +1145,13 @@ def _build_prompt(filename: str, indicators: list[dict], raw_text: str, *,
     """(system instruction, user prompt). Same for every model, so Gemini and
     local rules are comparable. All artifact content is neutralised and kept
     inside one <artifact> block; RAG examples go in a separate block."""
+    # the NLP stage's context label: the report calls a benign-context
+    # indicator legitimate / benign, so it is a poor rule string
     indicator_summary = "\n".join(
-        f"- [{i['type']}] {neutralise_injection(i['value'])}" for i in indicators[:30]
+        f"- [{i['type']}] {neutralise_injection(i['value'])}"
+        + (" (benign context: the report says it is legitimate)"
+           if i.get("context") == "benign" else "")
+        for i in indicators[:30]
     )
     artifact = f"""<artifact>
 filename: {neutralise_injection(filename)}
@@ -1554,7 +1511,8 @@ def rule_hash(rule_text: str) -> str:
 
 def _artifact_indicators(conn, artifact_id: int) -> list[dict]:
     return [dict(r) for r in conn.execute(
-        "SELECT type, value FROM indicators WHERE artifact_id=?", (artifact_id,))]
+        "SELECT type, value, context FROM indicators WHERE artifact_id=? AND "
+        "type NOT IN ('cve', 'attack_technique')", (artifact_id,))]
 
 def store_validation(conn, rule_id: int, intel: dict, artifact_text: str,
                      user_id: Optional[int]) -> dict:
@@ -1752,14 +1710,20 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
               details={"filename": display_name, "matches": injection_matches})
     conn.commit()
 
-    # NLP extraction
-    indicators = await extract_indicators_nlp(text)
-    for ind in indicators:
+    # NLP extraction (local spaCy + regex, merged; never fails the upload)
+    extracted = await extract_artifact(text)
+    all_indicators = extracted["indicators"]
+    for ind in all_indicators:
         conn.execute(
-            "INSERT INTO indicators (artifact_id, type, value) VALUES (?,?,?)",
-            (artifact_id, ind["type"], ind["value"])
-        )
+            "INSERT INTO indicators (artifact_id, type, value, found_by, context, cue, defanged) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (artifact_id, ind["type"], ind["value"], ind.get("found_by"), ind.get("context"),
+             ind.get("cue"), 1 if ind.get("defanged") else 0))
+    conn.execute("UPDATE artifacts SET nlp_entities=?, nlp_mode=? WHERE id=?",
+                 (json.dumps(extracted["entities"]), extracted["mode"], artifact_id))
     conn.commit()
+    # CVE / ATT&CK IDs are shown, not used as rule material
+    indicators = nlp_stage.for_generation(all_indicators)
 
     # LLM YARA generation
     result = await generate_yara_rule(display_name, indicators, text)
@@ -1802,7 +1766,10 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
     audit(conn, "upload", user=user, request=request, target=("artifact", artifact_id),
           details={"filename": display_name, "filehash": filehash, "rule_id": rule_id,
                    "generated_by": generated_by, "is_valid": is_valid,
-                   "indicators": len(indicators), "structured": info.get("structured"),
+                   "indicators": len(all_indicators), "nlp_mode": extracted["mode"],
+                   "nlp_found": {k: sum(1 for i in all_indicators if i.get("found_by") == k)
+                                 for k in ("nlp", "regex", "both")},
+                   "structured": info.get("structured"),
                    "repaired": info.get("repaired"),
                    "rag_sources": [s["name"] for s in rag_sources],
                    "fp_risk": intel["fp_risk"] if intel else None,
@@ -1818,7 +1785,8 @@ async def upload_artifact(request: Request, background: BackgroundTasks,
         "current_version": 1,
         "filename":    display_name,
         "filehash":    filehash,
-        "indicators":  indicators,
+        "indicators":  all_indicators,
+        "nlp_entities": extracted["entities"],
         "yara_rule":   rule_text,
         "is_valid":    is_valid,
         "validation":  validation_msg,
@@ -1909,12 +1877,14 @@ def get_rule(artifact_id: int, user=Depends(get_current_user)):
         (artifact_id, user["id"])
     ).fetchone()
     indicators = conn.execute(
-        "SELECT i.type, i.value FROM indicators i JOIN artifacts a ON i.artifact_id=a.id "
-        "WHERE i.artifact_id=? AND a.user_id=?",
+        "SELECT i.type, i.value, i.found_by, i.context, i.cue, i.defanged FROM indicators i "
+        "JOIN artifacts a ON i.artifact_id=a.id "
+        "WHERE i.artifact_id=? AND a.user_id=? ORDER BY i.id",
         (artifact_id, user["id"])
     ).fetchall()
     artifact = conn.execute(
-        "SELECT id, filename, filehash, uploaded, injection_suspected, injection_matches "
+        "SELECT id, filename, filehash, uploaded, injection_suspected, injection_matches, "
+        "nlp_entities, nlp_mode "
         "FROM artifacts WHERE id=? AND user_id=?", (artifact_id, user["id"])).fetchone()
     validation = latest_validation(conn, rule) if rule else None
     conn.close()
@@ -1931,8 +1901,11 @@ def get_rule(artifact_id: int, user=Depends(get_current_user)):
     artifact["injection_suspected"] = bool(artifact["injection_suspected"])
     artifact["injection_matches"] = (json.loads(artifact["injection_matches"])
                                      if artifact["injection_matches"] else [])
+    # NULL for artifacts uploaded before Phase 2D (shown without the NLP columns)
+    artifact["nlp_entities"] = (json.loads(artifact["nlp_entities"])
+                                if artifact["nlp_entities"] else None)
     return {"rule": rule, "artifact": artifact,
-            "indicators": [dict(i) for i in indicators],
+            "indicators": [dict(i, defanged=bool(i["defanged"])) for i in indicators],
             "validation": _validation_response(validation)}
 
 # ── Rule review: edit, versions, approve, export ──────────────────────────────
