@@ -18,7 +18,7 @@ class _UploadScreenState extends State<UploadScreen> {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       // must match ALLOWED_EXTENSIONS on the backend
-      allowedExtensions: ['txt', 'log', 'json', 'csv', 'xml', 'md'],
+      allowedExtensions: ['txt', 'log', 'json', 'csv', 'xml', 'md', 'pdf'],
       withData: true,
     );
     if (result == null || result.files.isEmpty) return;
@@ -33,7 +33,9 @@ class _UploadScreenState extends State<UploadScreen> {
       setState(() => _status = '📤 Uploading file...');
       await Future.delayed(const Duration(milliseconds: 300));
 
-      setState(() => _status = '🔍 Extracting indicators with NLP...');
+      setState(() => _status = file.name.toLowerCase().endsWith('.pdf')
+          ? '📄 Extracting text from the PDF (isolated, text only)...'
+          : '🔍 Extracting indicators with NLP...');
       await Future.delayed(const Duration(milliseconds: 500));
 
       setState(() => _status = '🤖 Generating YARA rule with LLM...');
@@ -123,8 +125,9 @@ class _UploadScreenState extends State<UploadScreen> {
                       ),
                       const SizedBox(height: 8),
                       const Text(
-                        'Text reports only: .txt .log .json .csv .xml .md (max 5 MB).\n'
-                        'Don\'t upload malware samples, executables or archives.',
+                        'Text reports (.txt, .log, .json, .csv, .xml, .md) and PDF reports '
+                        'are accepted (max 5 MB; PDFs up to 50 pages, with a text layer).\n'
+                        'Don\'t upload malware samples or executables.',
                         textAlign: TextAlign.center,
                         style: TextStyle(color: Colors.white38, fontSize: 12),
                       ),

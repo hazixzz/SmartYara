@@ -130,6 +130,17 @@ class ApiService {
     throw _error(response, 'Failed to load artifacts');
   }
 
+  // The text the pipeline used for an artifact: for a PDF the cleaned text
+  // extracted from it (never the PDF itself).
+  static Future<Map<String, dynamic>> getArtifactText(int artifactId) async {
+    final response = await http.get(
+      Uri.parse('$baseUrl/artifacts/$artifactId/text'),
+      headers: await _authHeaders(),
+    );
+    if (response.statusCode == 200) return jsonDecode(response.body);
+    throw _error(response, 'Failed to load the extracted text');
+  }
+
   static Future<Map<String, dynamic>> getArtifactRule(int artifactId) async {
     final response = await http.get(
       Uri.parse('$baseUrl/artifacts/$artifactId/rule'),

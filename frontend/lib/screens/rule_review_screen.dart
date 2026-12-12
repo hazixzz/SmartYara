@@ -466,10 +466,52 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
             child: _pill('Possible prompt injection', Colors.redAccent,
                 Icons.report_gmailerrorred),
           ),
+        if (_artifact['source_type'] == 'pdf') ...[
+          _pill('Extracted from PDF (${_artifact['pdf_pages'] ?? '?'} pages)', _cyan,
+              Icons.picture_as_pdf_outlined),
+          TextButton.icon(
+            onPressed: _showExtractedText,
+            icon: const Icon(Icons.article_outlined, size: 16, color: _cyan),
+            label: const Text('View extracted text', style: TextStyle(color: _cyan)),
+          ),
+        ],
         Text('${_indicators.length} indicators extracted',
             style: const TextStyle(color: Colors.white54, fontSize: 13)),
       ],
     );
+  }
+
+  // The cleaned text extracted from the PDF: what the NLP stage and the model
+  // saw, so the analyst can check that nothing was lost or garbled.
+  Future<void> _showExtractedText() async {
+    try {
+      final d = await ApiService.getArtifactText(widget.artifactId);
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF112240),
+          title: Text(
+              'Extracted text (${d['pdf_pages'] ?? '?'} pages'
+              '${d['truncated'] == true ? ', shortened' : ''})',
+              style: const TextStyle(color: Colors.white, fontSize: 16)),
+          content: SizedBox(
+            width: 760,
+            height: 520,
+            child: SingleChildScrollView(
+              child: SelectableText('${d['text'] ?? ''}',
+                  style: const TextStyle(
+                      color: Colors.white70, fontFamily: 'monospace', fontSize: 12)),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+          ],
+        ),
+      );
+    } catch (e) {
+      if (mounted) _snack('$e', error: true);
+    }
   }
 
   Widget _pill(String label, Color color, IconData icon) {
