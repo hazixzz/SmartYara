@@ -26,10 +26,11 @@ In SmartYARA, an "environment" is always a test VM.
 |------|-----|------------|--------|
 | **Static validation (inside SmartYARA)** | `static` | The automatic checks the app runs on every rule version: compile (yara-python + YARA-X), lint, condition strength, grounding, clean-file scan, threat intel, ATT&CK, file type, robustness. Not an environment | runs on every rule |
 | **Environment 1: Kali analysis lab** | `kali-lab` | The Kali VM with the labelled malware dataset (Phase 3D). A rule is scanned there against its family's samples, other families' samples and clean files | optional, needs `LAB_ENABLED=true` |
-| **Environment 2: Ubuntu SIEM (Wazuh)** | `ubuntu-siem` | The Wazuh SIEM lab (Phase 3B) | not run yet |
+| **Environment 2: Ubuntu SIEM (Wazuh)** | `ubuntu-siem` | The Ubuntu VM with Wazuh (Phase 3B). An approved rule is deployed to the Wazuh manager; harmless test files dropped into a monitored folder must raise (or not raise) a level-12 YARA alert | optional, needs `LAB_ENABLED=true` |
 
 The key is what is stored in `rule_validations.environment` and used by the
-API (`POST /rules/{id}/validate?environment=static|kali-lab`). Before this
+API (`POST /rules/{id}/validate?environment=static|kali-lab`,
+`POST /rules/{id}/deploy` for `ubuntu-siem`). Before this
 naming, static validation was called "Environment 1" (`env1`) and the Kali
 lab test was the environment `dataset`:
 
@@ -573,7 +574,7 @@ runs it again.
 | Confidence, self-check | info only | |
 
 Environment 1: Kali analysis lab writes to the same table with environment
-`kali-lab`; Environment 2: Ubuntu SIEM (Wazuh) (Phase 3B) will use
+`kali-lab`; Environment 2: Ubuntu SIEM (Wazuh) (Phase 3B) uses
 `ubuntu-siem`. The names are in `backend/validation/environments.py`.
 
 ### Automated review checklist and approval
@@ -584,11 +585,12 @@ Strings relevant, grounded & robust · Condition strength · No false positives
 on clean files · IOCs verified by threat intel · MITRE mapping backed by
 evidence · Correct file-type targeting & encoding · Tested in Environment 1: Kali analysis lab
 (row id `kali_lab`, Phase 3D, see below) · Tested in Environment 2: Ubuntu SIEM (Wazuh) (row id
-`ubuntu_siem`), which says "not run yet" until Phase 3B.
+`ubuntu_siem`, Phase 3B, see below).
 
 The **Automated review** panel lists the three steps: Static validation (its
 status and version), Environment 1: Kali analysis lab (its latest result, or
-why there is none) and Environment 2: Ubuntu SIEM (Wazuh) — not run yet.
+why there is none) and Environment 2: Ubuntu SIEM (Wazuh) (its latest
+result per test file, or why there is none).
 
 The analyst stays in the loop: they tick **I reviewed the automated results**
 and press Approve. The server blocks approval if any row is FAIL, if the rule
@@ -677,10 +679,47 @@ full procedure, the safety rules and how results are counted are in
 
 ---
 
+## Environment 2: Ubuntu SIEM (Wazuh) — deployment test (Phase 3B)
+
+An approved rule is deployed to a real SIEM and must raise the right alerts.
+One Ubuntu VM runs Wazuh all-in-one (manager, indexer, dashboard) and
+monitors itself (agent 000). Following Wazuh's proof of concept
+[Detecting malware using YARA integration](https://documentation.wazuh.com/current/proof-of-concept-guide/detect-malware-yara-integration.html):
+file integrity monitoring watches `/var/yara-test/` in real time, a new or
+changed file runs the YARA active response with every SmartYARA rule, and a
+match becomes a **level-12 alert in group `yara`** with the rule name, file
+path, agent and SHA-256. Setup, verify and undo: [siem/SETUP.md](siem/SETUP.md);
+architecture and demo script: [docs/siem-architecture.md](docs/siem-architecture.md).
+
+**Deploy to Ubuntu SIEM** (Rule Review, approved rules only, hidden when the
+lab can't be used) calls `POST /rules/{id}/deploy`: the rule is compiled with
+`yara_safe` (include directives refused), written atomically to the Wazuh
+manager, then three harmless files generated from the rule are dropped one
+at a time: a **match** file (a PE/ELF header without code plus the rule's
+strings), a **near-miss** file (too few strings) and a **clean** file. For
+each file the Wazuh indexer is asked for the alert (`wazuh-alerts-*`,
+`rule.groups: yara`), the file is also scanned directly with yara, and it is
+deleted. The result is stored with environment `ubuntu-siem`:
+
+| Checklist row | When |
+|---|---|
+| PASS | the match file (and target-family real samples that match) alert; the near-miss, clean and other-family files don't |
+| WARN | not run yet, or the lab is unavailable |
+| FAIL | an alert on a near-miss / clean / other-family file, or no alert although the direct scan matched |
+
+A passing test counts toward **high** confidence like Environment 1; a failed
+one makes it low. Command line (same checks, all deployed rules):
+`python siem/deploy_rules.py --rule-id N` and `python siem/siem_test.py`
+(`--real-samples N` adds samples from the Kali dataset; they go Kali → Ubuntu
+directly, are never executed and are deleted right after). Results also go
+to `siem/out/<time>/` (CSV + `summary.md`, git-ignored).
+
+---
+
 ## Lab switch
 
-The lab (Environment 1: Kali analysis lab now, Environment 2: Ubuntu SIEM
-(Wazuh) in Phase 3B) is optional. SmartYARA works without it: upload,
+The labs (Environment 1: Kali analysis lab and Environment 2: Ubuntu SIEM
+(Wazuh)) are optional. SmartYARA works without it: upload,
 generate, static validation, review, approve and export.
 
 | Setting | Default | Meaning |
@@ -688,14 +727,16 @@ generate, static validation, review, approve and export.
 | `LAB_ENABLED` | `false` | `false`: no SSH or lab connection is ever attempted, not even by the dataset scripts. Set `true` on the machine that has the lab |
 | `LAB_ACCESS` | `admin` | Who may use an enabled lab: `admin` or `all` |
 
-- `GET /lab/status` returns `{enabled, available, can_use, reason}`. It checks
-  the lab only when it is enabled and the user may use it (short timeout,
+- `GET /lab/status` returns `{enabled, available, can_use, reason}` for
+  Environment 1 and the same under `ubuntu_siem` for Environment 2. It checks
+  a lab only when it is enabled and the user may use it (short timeout,
   cached for 60 s), and never returns the host, user, key path or subnet.
-- **Test in Kali analysis lab** is hidden unless `can_use` is true. The server enforces
+- **Test in Kali analysis lab** and **Deploy to Ubuntu SIEM** are hidden
+  unless their `can_use` is true. The server enforces
   the same rule: 403 when the lab is off or not for this user, 503 when it
   can't be reached. All are audited.
-- Without the lab, the checklist row **Tested in Environment 1: Kali analysis lab** is a
-  warning: "Not available on this server — static validation only,
+- Without the lab, the checklist rows **Tested in Environment 1: Kali analysis lab**
+  and **Tested in Environment 2: Ubuntu SIEM (Wazuh)** are a warning: "Not available on this server — static validation only,
   confidence capped at medium". Approval with a justification works as usual, and results
   stored earlier still show.
 - New lab endpoints should call `require_lab()` (`main.py`) first.
@@ -737,10 +778,11 @@ All endpoints except register/login need `Authorization: Bearer <token>`.
 | POST | `/rules/{rule_id}/versions/{version}/restore` | Copy an old version into a new version |
 | GET | `/rules/{rule_id}/intel` | Strength analysis: strings with kind, tier, TI verdict and clean-file hits; target family and type; confidence; FP risk; benign scan; ATT&CK with evidence |
 | POST | `/rules/{rule_id}/intel/refresh` | Ask the TI providers again, bypassing the cache (rate limited, audited) |
-| GET | `/rules/{rule_id}/validation` | Latest static validation report and automated checklist (`stale` if the rule changed since); `kali_lab`: the latest Environment 1 result for this rule text |
+| GET | `/rules/{rule_id}/validation` | Latest static validation report and automated checklist (`stale` if the rule changed since); `kali_lab` / `ubuntu_siem`: the latest Environment 1 / Environment 2 result for this rule text |
 | POST | `/rules/{rule_id}/validate[?environment=static]` | Re-run the analysis and static validation (rate limited, audited). `environment=env1`: deprecated alias |
-| POST | `/rules/{rule_id}/validate?environment=kali-lab[&family=...]` | Test the rule in Environment 1: Kali analysis lab (labelled dataset), then re-run static validation (owner or admin, subject to the lab switch; rate limited, audited; 403 if the lab is off or not for this user, 503 if unreachable). `environment=dataset`: deprecated alias. `environment=ubuntu-siem`: 400, not run yet (Phase 3B) |
-| GET | `/lab/status` | Whether this user can run lab tests: `{enabled, available, can_use, reason}` |
+| POST | `/rules/{rule_id}/validate?environment=kali-lab[&family=...]` | Test the rule in Environment 1: Kali analysis lab (labelled dataset), then re-run static validation (owner or admin, subject to the lab switch; rate limited, audited; 403 if the lab is off or not for this user, 503 if unreachable). `environment=dataset`: deprecated alias. `environment=ubuntu-siem`: 400, use `/deploy` |
+| POST | `/rules/{rule_id}/deploy` | Environment 2: Ubuntu SIEM (Wazuh): deploy an approved rule to the Wazuh manager, test it with harmless match / near-miss / clean files, store the result, re-run static validation (owner or admin, subject to the lab switch; rate limited, audited; 409 if not approved, 403 lab off, 503 unreachable) |
+| GET | `/lab/status` | Whether this user can run lab tests: `{enabled, available, can_use, reason}`, and `ubuntu_siem` with the same keys |
 | POST | `/rules/{rule_id}/approve` | Approve: `{"reviewed": true, "justifications": {row_id: text}}`; blocked by FAIL rows or a stale validation. Old row ids `dataset` / `siem_lab` are accepted for `kali_lab` / `ubuntu_siem` |
 | GET | `/rules/{rule_id}/export` | Download an approved rule as `.yar` |
 | GET | `/dashboard/stats` | Counts of artifacts, rules, approved/draft rules, indicators |
@@ -796,6 +838,11 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `KALI_HOST` / `KALI_USER` / `KALI_SSH_KEY` | – | Environment 1: Kali analysis lab VM (an IP inside `LAB_SUBNET`), its SSH user and private key path (forward slashes) |
 | `LAB_SUBNET` | – | The host-only lab network; anything outside it is refused |
 | `KALI_DATASET_DIR` | `/opt/smartyara-dataset` | Dataset folder on Kali |
+| `UBUNTU_HOST` / `UBUNTU_USER` | – | Environment 2: Ubuntu SIEM (Wazuh) VM (an IP inside `LAB_SUBNET`) and its SSH user |
+| `UBUNTU_SSH_KEY` | `KALI_SSH_KEY` | SSH key for the Ubuntu VM |
+| `WAZUH_INDEXER_URL` / `_USER` / `_PASSWORD` | – | The Wazuh indexer (alerts); the password is never logged or put on a command line |
+| `WAZUH_INDEXER_VIA` | `ssh` | `ssh`: query the indexer on the VM itself (all-in-one listens on 127.0.0.1 only); `direct`: from this computer |
+| `SIEM_KALI_KEY` | `~/.ssh/smartyara_siem` | Real samples only: a lab-only key on Kali for copying zips straight to the Ubuntu VM |
 | `DATASET_FAMILIES` | `LockBit,AgentTesla,RedLineStealer,Remcos,AsyncRAT,Formbook,Mirai` | Families downloaded and evaluated |
 | `DATASET_MIN_RECALL` | `0.7` | Recall needed to pass **Tested in Environment 1: Kali analysis lab** |
 | `DATASET_TRAIN_MODE` | `clusters` | Dataset evaluation only: one rule per variant cluster of the training samples (`clusters`, beat K=3 in every run of the final comparison) or one rule from all K training samples (`k`). Normal uploads are not affected |
@@ -827,10 +874,12 @@ python test_phase3a.py
 python test_phase3d.py
 python test_lab_switch.py
 python test_yara_includes.py
+python test_rename.py
+python test_phase3b.py
 ```
 
-`test_phase3d.py` and `test_lab_switch.py` mock SSH and Kali: they never touch a
-sample or the lab.
+`test_phase3d.py`, `test_lab_switch.py` and `test_phase3b.py` mock SSH, Kali
+and the Wazuh indexer: they never touch a sample or a lab VM.
 
 `test_phase2b.py` uses a fake Ollama and a tiny fake knowledge base, so it
 needs neither Ollama nor `rag/kb.sqlite`. `test_phase2c.py` uses mocked
