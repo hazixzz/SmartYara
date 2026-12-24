@@ -56,8 +56,8 @@ REPORT = (b"Sandbox report. File type: PE32 executable\nProcess: loader_zx81.exe
           b"Mutex: Global\\ZxMutex_9917\nGET http://zx-c2-update.top/gate.php\n")
 
 def login(name):
-    client.post("/auth/register", json={"username": name, "password": "pw"})
-    r = client.post("/auth/login", data={"username": name, "password": "pw"})
+    client.post("/auth/register", json={"username": name, "password": "Test-Passw0rd-2026"})
+    r = client.post("/auth/login", data={"username": name, "password": "Test-Passw0rd-2026"})
     return {"Authorization": "Bearer " + r.json()["access_token"]}
 
 A = login("alice_inc")

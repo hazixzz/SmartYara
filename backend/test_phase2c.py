@@ -435,8 +435,8 @@ client = TestClient(main.app)
 main.BENIGN = BenignCorpus(BENIGN_DIR, main.DB_PATH)
 
 def login(name):
-    client.post("/auth/register", json={"username": name, "password": "pw-123456"})
-    r = client.post("/auth/login", data={"username": name, "password": "pw-123456"})
+    client.post("/auth/register", json={"username": name, "password": "Test-Passw0rd-2026"})
+    r = client.post("/auth/login", data={"username": name, "password": "Test-Passw0rd-2026"})
     return {"Authorization": "Bearer " + r.json()["access_token"]}
 
 A, B = login("analyst_a"), login("analyst_b")

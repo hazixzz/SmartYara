@@ -317,8 +317,8 @@ def test_missing_spacy_model_falls_back_to_regex():
         assert any("spaCy unavailable" in line for line in logs)
         # an upload still works
         client = TestClient(main.app)
-        client.post("/auth/register", json={"username": "nomodel", "password": "pw"})
-        tok = client.post("/auth/login", data={"username": "nomodel", "password": "pw"}).json()
+        client.post("/auth/register", json={"username": "nomodel", "password": "Test-Passw0rd-2026"})
+        tok = client.post("/auth/login", data={"username": "nomodel", "password": "Test-Passw0rd-2026"}).json()
         r = client.post("/artifacts/upload", headers={"Authorization": "Bearer " + tok["access_token"]},
                         files={"file": ("r.txt", SAMPLES[0].encode())})
         assert r.status_code == 200, r.text
@@ -382,8 +382,8 @@ class FakeOllama:
 def test_upload_stores_found_by_context_and_entities():
     main._call_ollama = FakeOllama()
     client = TestClient(main.app)
-    client.post("/auth/register", json={"username": "nlpuser", "password": "pw"})
-    tok = client.post("/auth/login", data={"username": "nlpuser", "password": "pw"}).json()
+    client.post("/auth/register", json={"username": "nlpuser", "password": "Test-Passw0rd-2026"})
+    tok = client.post("/auth/login", data={"username": "nlpuser", "password": "Test-Passw0rd-2026"}).json()
     h = {"Authorization": "Bearer " + tok["access_token"]}
     text = ARTIFACT + "Seen with the LockBit ransomware at hxxp://zx-c2-update[.]top/gate.\n"
     r = client.post("/artifacts/upload", headers=h, files={"file": ("r.txt", text.encode())})

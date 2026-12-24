@@ -380,8 +380,8 @@ def test_attack_techniques_are_matched_and_tagged():
 client = TestClient(main.app)
 
 def test_rationale_and_rag_sources_saved_and_returned():
-    client.post("/auth/register", json={"username": "b2", "password": "pw-123456"})
-    tok = client.post("/auth/login", data={"username": "b2", "password": "pw-123456"}
+    client.post("/auth/register", json={"username": "b2", "password": "Test-Passw0rd-2026"})
+    tok = client.post("/auth/login", data={"username": "b2", "password": "Test-Passw0rd-2026"}
                       ).json()["access_token"]
     h = {"Authorization": f"Bearer {tok}"}
     built = build(spec(GROUNDED))

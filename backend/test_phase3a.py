@@ -570,8 +570,8 @@ main._call_ollama = FakeOllama(json.dumps(INJ_SPEC))
 client = TestClient(main.app)
 
 def login(username):
-    client.post("/auth/register", json={"username": username, "password": "pw"})
-    r = client.post("/auth/login", data={"username": username, "password": "pw"})
+    client.post("/auth/register", json={"username": username, "password": "Test-Passw0rd-2026"})
+    r = client.post("/auth/login", data={"username": username, "password": "Test-Passw0rd-2026"})
     return {"Authorization": "Bearer " + r.json()["access_token"]}
 
 A, B = login("alice3a"), login("bob3a")

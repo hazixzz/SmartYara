@@ -356,13 +356,13 @@ ARTIFACT = ("Sandbox report (synthetic). File type: PE32 executable\n"
             "GET http://zx-c2-update.top/gate.php\n")
 
 def login(username, admin=False):
-    client.post("/auth/register", json={"username": username, "password": "pw"})
+    client.post("/auth/register", json={"username": username, "password": "Test-Passw0rd-2026"})
     if admin:
         conn = sqlite3.connect(main.DB_PATH)
         conn.execute("UPDATE users SET role='admin' WHERE username=?", (username,))
         conn.commit()
         conn.close()
-    r = client.post("/auth/login", data={"username": username, "password": "pw"})
+    r = client.post("/auth/login", data={"username": username, "password": "Test-Passw0rd-2026"})
     return {"Authorization": "Bearer " + r.json()["access_token"]}
 
 A, B, ADMIN = login("alice3d"), login("bob3d"), login("root3d", admin=True)

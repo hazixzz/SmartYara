@@ -209,6 +209,38 @@ async def reject_oversized_uploads(request: Request, call_next):
 def _too_large_message() -> str:
     return f"File too large (max {MAX_UPLOAD_MB:g} MB)"
 
+# Security headers on every API response (misuse cases: clickjacking, MIME
+# sniffing, data leaking through referrers). The API serves JSON, so its CSP
+# allows nothing; the interactive docs (/docs, /redoc) get a CSP that lets
+# Swagger UI / ReDoc load from the jsDelivr CDN FastAPI uses. HSTS is sent when
+# the API itself is reached over HTTPS (behind a proxy, the proxy sends it).
+API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+DOCS_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://fastapi.tiangolo.com "
+            "https://cdn.redoc.ly; worker-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'")
+DOCS_PATHS = ("/docs", "/redoc")
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    response.headers.setdefault("Content-Security-Policy",
+                                DOCS_CSP if request.url.path.startswith(DOCS_PATHS) else API_CSP)
+    if request.url.scheme == "https":
+        response.headers.setdefault("Strict-Transport-Security",
+                                    "max-age=31536000; includeSubDomains")
+    return response
+
 # CORS: only the configured frontend origins, plus localhost/127.0.0.1 on any
 # port (flutter run picks a random port). Added after the other middleware so
 # it is the outermost layer and its headers are also on 413/429 responses.
@@ -698,7 +730,37 @@ class RegisterRequest(BaseModel):
     password: str
     # any other field, e.g. "role", is ignored: register only creates analysts
 
+# Password policy for NEW passwords (registration, admin create / reset,
+# change password). Login never applies it, so accounts created before the
+# policy still log in; their owners meet it at the next password change.
+MIN_PASSWORD_LENGTH = 12
+# common passwords of 12+ characters (shorter ones already fail the length
+# rule); compared case-insensitively
+COMMON_PASSWORDS = {
+    "123456789012", "1234567890123", "12345678901234", "123456789abc", "1234567890ab",
+    "000000000000", "111111111111", "123123123123", "121212121212", "112233445566",
+    "password1234", "password12345", "password123!", "passwordpassword", "password@123",
+    "qwertyuiopas", "qwerty123456", "qwertyuiop12", "1q2w3e4r5t6y", "1qaz2wsx3edc",
+    "abcdefghijkl", "abc123456789", "abcd12345678", "iloveyou1234", "letmein12345",
+    "welcome12345", "welcome@1234", "changeme1234", "administrator", 
+    "adminadmin12", "administrator1", "superman1234", "football1234", "baseball1234",
+    "sunshine1234", "princess1234", "monkey123456", "dragon123456", "trustno1trustno1",
+    "smartyara123", "smartyara1234", "yararules123", "malware12345",
+}
+PASSWORD_RULE = (f"Passwords need at least {MIN_PASSWORD_LENGTH} characters and must not be "
+                 "a common password.")
+
+def check_password_policy(password: str) -> None:
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise HTTPException(status_code=400,
+                            detail=f"Password too short: {PASSWORD_RULE}")
+    if password.lower() in COMMON_PASSWORDS:
+        raise HTTPException(status_code=400,
+                            detail=f"This password is too common: {PASSWORD_RULE}")
+
 def _check_credentials(username: str, password: str) -> str:
+    """Username and a NEW password (registration, admin create / reset,
+    change password)."""
     username = username.strip()
     if not username or len(username) > MAX_USERNAME_LENGTH:
         raise HTTPException(status_code=400,
@@ -708,11 +770,29 @@ def _check_credentials(username: str, password: str) -> str:
     if len(password.encode()) > MAX_PASSWORD_BYTES:
         raise HTTPException(status_code=400,
                             detail=f"Password must be at most {MAX_PASSWORD_BYTES} bytes")
+    check_password_policy(password)
     return username
+
+# Self-registration (misuse case: anyone creating accounts). false: only
+# admins add users (Admin > Manage Users); the web app hides "Register".
+REGISTRATION_ENABLED = os.getenv("REGISTRATION_ENABLED", "true").strip().lower() in (
+    "1", "true", "yes")
+REGISTRATION_DISABLED_MSG = "Registration is disabled on this server. Ask an administrator for an account."
+
+@app.get("/auth/config")
+def auth_config():
+    """Public settings the login / register screens need (nothing secret)."""
+    return {"registration_enabled": REGISTRATION_ENABLED,
+            "password_min_length": MIN_PASSWORD_LENGTH, "password_rule": PASSWORD_RULE}
 
 @app.post("/auth/register")
 @limiter.limit(lambda: REGISTER_RATE_LIMIT)
 def register(request: Request, req: RegisterRequest):
+    if not REGISTRATION_ENABLED:
+        audit_now("register_refused", request=request,
+                  details={"username": req.username[:MAX_USERNAME_LENGTH],
+                           "reason": "registration disabled"})
+        raise HTTPException(status_code=403, detail=REGISTRATION_DISABLED_MSG)
     username = _check_credentials(req.username, req.password)
     conn = get_db()
     try:

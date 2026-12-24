@@ -56,11 +56,11 @@ def reset_limits():
     # each test starts with fresh rate-limit counters
     main.limiter.reset()
 
-def register(username, password="pw-123456", **extra):
+def register(username, password="Test-Passw0rd-2026", **extra):
     reset_limits()
     return client.post("/auth/register", json={"username": username, "password": password, **extra})
 
-def login(username, password="pw-123456"):
+def login(username, password="Test-Passw0rd-2026"):
     reset_limits()
     r = client.post("/auth/login", data={"username": username, "password": password})
     assert r.status_code == 200, r.text
@@ -116,9 +116,9 @@ def test_analyst_gets_403_on_every_admin_endpoint():
     uid = user_id("plain_analyst")
     calls = [
         ("get", "/admin/users", None),
-        ("post", "/admin/users", {"username": "x1", "password": "pw-123456"}),
+        ("post", "/admin/users", {"username": "x1", "password": "Test-Passw0rd-2026"}),
         ("patch", f"/admin/users/{uid}", {"role": "admin"}),
-        ("post", f"/admin/users/{uid}/reset-password", {"new_password": "pw-999999"}),
+        ("post", f"/admin/users/{uid}/reset-password", {"new_password": "Reset-Passw0rd-2026"}),
         ("get", "/admin/audit-logs", None),
         ("get", "/admin/audit-logs/verify", None),
     ]
@@ -141,18 +141,18 @@ def test_register_cannot_set_role():
 
 def test_admin_creates_updates_and_resets_users():
     r = client.post("/admin/users", headers=ADMIN,
-                    json={"username": "new_analyst", "password": "pw-123456"})
+                    json={"username": "new_analyst", "password": "Test-Passw0rd-2026"})
     assert r.status_code == 200 and r.json()["role"] == "analyst"
     uid = r.json()["id"]
     assert client.post("/admin/users", headers=ADMIN,
-                       json={"username": "bad_role", "password": "pw", "role": "root"}
+                       json={"username": "bad_role", "password": "Test-Passw0rd-2026", "role": "root"}
                        ).status_code == 400
     r = client.patch(f"/admin/users/{uid}", headers=ADMIN, json={"role": "admin"})
     assert r.status_code == 200 and r.json()["role"] == "admin"
     r = client.post(f"/admin/users/{uid}/reset-password", headers=ADMIN,
-                    json={"new_password": "brand-new-pw"})
+                    json={"new_password": "Brand-new-passw0rd"})
     assert r.status_code == 200
-    login("new_analyst", "brand-new-pw")
+    login("new_analyst", "Brand-new-passw0rd")
     users = {u["username"]: u for u in client.get("/admin/users", headers=ADMIN).json()}
     assert "password" not in users["new_analyst"]
 
@@ -168,7 +168,7 @@ def test_last_active_admin_guard():
     # guard is checked on the shared function the endpoint uses.
     conn = main.get_db()
     conn.execute("INSERT INTO users (username, password, role) VALUES (?, ?, 'admin')",
-                 ("lonely_admin", main.hash_password("pw-123456")))
+                 ("lonely_admin", main.hash_password("Test-Passw0rd-2026")))
     conn.execute("UPDATE users SET is_active=0 WHERE role='admin' AND username<>'lonely_admin'")
     target = conn.execute("SELECT * FROM users WHERE username='lonely_admin'").fetchone()
     for role, active in (("analyst", True), ("admin", False)):
@@ -183,7 +183,7 @@ def test_last_active_admin_guard():
 
 def test_role_change_applies_to_existing_token():
     client.post("/admin/users", headers=ADMIN,
-                json={"username": "temp_admin", "password": "pw-123456", "role": "admin"})
+                json={"username": "temp_admin", "password": "Test-Passw0rd-2026", "role": "admin"})
     h = login("temp_admin")
     assert client.get("/admin/users", headers=h).status_code == 200
     client.patch(f"/admin/users/{user_id('temp_admin')}", headers=ADMIN,
@@ -200,23 +200,23 @@ def test_disabled_users_token_is_rejected():
     r = client.get("/artifacts", headers=h)
     assert r.status_code == 401 and r.json()["detail"] == "Account disabled"
     reset_limits()
-    r = client.post("/auth/login", data={"username": "soon_disabled", "password": "pw-123456"})
+    r = client.post("/auth/login", data={"username": "soon_disabled", "password": "Test-Passw0rd-2026"})
     assert r.status_code == 401
 
 # ── 3. Rate limits and account lockout ──────────────────────────────────────
 def test_login_rate_limit_per_ip():
     register("rate_user")
     reset_limits()
-    codes = [client.post("/auth/login", data={"username": "rate_user", "password": "pw-123456"}
+    codes = [client.post("/auth/login", data={"username": "rate_user", "password": "Test-Passw0rd-2026"}
                          ).status_code for _ in range(6)]
     assert codes == [200] * 5 + [429], codes
-    r = client.post("/auth/login", data={"username": "rate_user", "password": "pw-123456"})
+    r = client.post("/auth/login", data={"username": "rate_user", "password": "Test-Passw0rd-2026"})
     assert r.status_code == 429 and "Too many requests" in r.json()["detail"]
     assert audit_rows("rate_limited")[-1]["details"].find("/auth/login") != -1
 
 def test_register_rate_limit_per_ip():
     reset_limits()
-    codes = [client.post("/auth/register", json={"username": f"reg_{i}", "password": "pw-1"}
+    codes = [client.post("/auth/register", json={"username": f"reg_{i}", "password": "Test-Passw0rd-2026"}
                          ).status_code for i in range(4)]
     assert codes == [200, 200, 200, 429], codes
 
@@ -237,7 +237,7 @@ def test_account_locks_after_5_failed_logins():
         assert r.json()["detail"] == "Invalid credentials or account locked"
     reset_limits()
     # even the right password is refused, with the same generic message
-    r = client.post("/auth/login", data={"username": "victim", "password": "pw-123456"})
+    r = client.post("/auth/login", data={"username": "victim", "password": "Test-Passw0rd-2026"})
     assert r.status_code == 401 and r.json()["detail"] == "Invalid credentials or account locked"
     # an unknown username gets exactly the same answer (no user enumeration)
     reset_limits()
@@ -301,7 +301,7 @@ def test_audit_log_never_contains_secrets():
     upload(h)
     blob = "\n".join(str(r) for r in audit_rows())
     token = h["Authorization"][7:]
-    for secret in ("pw-123456", "brand-new-pw", ADMIN_PW, token, TEST_SECRET, TEST_FERNET_KEY):
+    for secret in ("Test-Passw0rd-2026", "Brand-new-passw0rd", ADMIN_PW, token, TEST_SECRET, TEST_FERNET_KEY):
         assert secret not in blob, "secret found in audit log"
 
 def test_audit_logs_reject_update_and_delete():
@@ -517,29 +517,29 @@ def test_admin_password_reset_signs_out_old_tokens():
     h = analyst("reset_me")
     assert client.get("/artifacts", headers=h).status_code == 200
     r = client.post(f"/admin/users/{user_id('reset_me')}/reset-password", headers=ADMIN,
-                    json={"new_password": "after-reset-pw"})
+                    json={"new_password": "After-reset-passw0rd"})
     assert r.status_code == 200
     r = client.get("/artifacts", headers=h)
     assert r.status_code == 401 and "password was changed" in r.json()["detail"]
-    h2 = login("reset_me", "after-reset-pw")
+    h2 = login("reset_me", "After-reset-passw0rd")
     assert client.get("/artifacts", headers=h2).status_code == 200
 
 def test_own_password_change_signs_out_other_sessions():
     laptop = analyst("changer")
     phone = login("changer")
     r = client.post("/auth/change-password", headers=laptop,
-                    json={"current_password": "wrong", "new_password": "x-new-pw"})
+                    json={"current_password": "wrong", "new_password": "X-new-passw0rd-2026"})
     assert r.status_code == 400
     assert client.get("/artifacts", headers=phone).status_code == 200   # nothing changed
     r = client.post("/auth/change-password", headers=laptop,
-                    json={"current_password": "pw-123456", "new_password": "x-new-pw"})
+                    json={"current_password": "Test-Passw0rd-2026", "new_password": "X-new-passw0rd-2026"})
     assert r.status_code == 200, r.text
     fresh = {"Authorization": "Bearer " + r.json()["access_token"]}
     for old in (laptop, phone):
         assert client.get("/artifacts", headers=old).status_code == 401
     assert client.get("/artifacts", headers=fresh).status_code == 200
     assert "token_version" not in client.get("/auth/me", headers=fresh).json()
-    login("changer", "x-new-pw")
+    login("changer", "X-new-passw0rd-2026")
     actions = [r["action"] for r in audit_rows() if r["username"] == "changer"]
     assert "password_change_failed" in actions and "password_change" in actions
 

@@ -92,13 +92,13 @@ def audits(action):
     return [json.loads(r[0]) if r[0] else {} for r in rows]
 
 def login(username, admin=False):
-    client.post("/auth/register", json={"username": username, "password": "pw"})
+    client.post("/auth/register", json={"username": username, "password": "Test-Passw0rd-2026"})
     if admin:
         conn = db()
         conn.execute("UPDATE users SET role='admin' WHERE username=?", (username,))
         conn.commit()
         conn.close()
-    r = client.post("/auth/login", data={"username": username, "password": "pw"})
+    r = client.post("/auth/login", data={"username": username, "password": "Test-Passw0rd-2026"})
     return {"Authorization": "Bearer " + r.json()["access_token"]}
 
 A, B, ADMIN = login("alice_siem"), login("bob_siem"), login("root_siem", admin=True)
