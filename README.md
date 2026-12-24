@@ -115,7 +115,7 @@ The server refuses to start, with a message saying what to fix, if
 Run the backend server:
 
 ```powershell
-python -m uvicorn main:app --reload --port 8000
+python -m uvicorn main:app --reload --port 8000 --no-server-header
 ```
 
 If `uvicorn` is not on PATH, use the command above with `python -m uvicorn`.
@@ -205,6 +205,9 @@ If `flutter` is not recognized, make sure the Flutter SDK is installed and the `
 | Feature | Misuse case covered |
 |---------|---------------------|
 | Strong `SECRET_KEY` required at start-up | Forged login tokens |
+| Password policy for new passwords: at least 12 characters, not a common password (registration, admin create / reset, change password; existing accounts still log in) | Brute force or credential theft |
+| Self-registration switch `REGISTRATION_ENABLED` (when `false`, only admins add users and the web app hides Sign Up) | Anyone creating accounts |
+| Security headers on every API response (CSP, nosniff, anti-framing, Referrer-, Permissions- and Cross-Origin policies; HSTS over HTTPS), no `Server` header | Clickjacking, MIME sniffing, server fingerprinting |
 | Roles (`analyst`, `admin`), admin-only Manage Users, role checked from the DB on every request | Privilege escalation |
 | Rate limits + account lockout with one generic error message | Brute-force login, username enumeration |
 | Append-only, hash-chained audit log with integrity check | Tampering with or deleting log trails |
@@ -922,9 +925,45 @@ SmartYARA is built to run locally. Before putting it on the internet, add:
 - **Trusted-proxy client IPs:** behind a reverse proxy every request seems to
   come from the proxy, so rate limits and audit entries need the real client
   address from a trusted proxy only.
-- **A registration switch:** anyone who can reach the app can register now.
 - **Production start-up checks:** refuse to start with development settings
   (e.g. localhost origins, no HTTPS, interactive API docs left open).
+- **HTTPS** (finding L4 of the security tests): serve the API and the web app
+  over HTTPS at hosting, with HSTS (see below).
+
+(The registration switch, `REGISTRATION_ENABLED`, was added after the
+security tests; set it to `false` online.)
+
+### Hosting the web app: security headers
+
+The API sends its own security headers (CSP `default-src 'none'`,
+`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`,
+`Permissions-Policy`, Cross-Origin policies; HSTS when reached over HTTPS)
+and no `Server` header when started with `--no-server-header`. The web app is
+static files (`flutter build web`), so the web server that hosts them must
+send these headers. This set was checked in Chrome with the release build
+(login, upload `.txt` and `.pdf`, review, approve, export, admin pages: no CSP
+violations, no console errors); replace `https://api.example.org` with the
+API's address:
+
+```
+Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://www.gstatic.com; style-src 'self' 'unsafe-inline'; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://api.example.org https://www.gstatic.com https://fonts.gstatic.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: strict-origin-when-cross-origin
+Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Resource-Policy: same-origin
+Strict-Transport-Security: max-age=31536000; includeSubDomains   (HTTPS only)
+```
+
+Why the exceptions: Flutter loads CanvasKit (WebAssembly) from
+`www.gstatic.com` and fonts from `fonts.gstatic.com`, compiles WebAssembly
+(`'wasm-unsafe-eval'`) and inserts `<style>` elements at run time
+(`style-src 'unsafe-inline'`; ZAP reports this as a Medium alert). To drop the
+Google hosts, build with `flutter build web --no-web-resources-cdn` and remove
+them from the CSP. A `Cross-Origin-Embedder-Policy: require-corp` header is
+not set because it would block those CDN resources. Hide the web server's
+version (e.g. nginx `server_tokens off`).
 
 ---
 
@@ -935,7 +974,8 @@ All endpoints except register/login need `Authorization: Bearer <token>`.
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| POST | `/auth/register` | Create an analyst account (rate-limited) |
+| GET | `/auth/config` | Public: `registration_enabled`, the password rule (for the login screen) |
+| POST | `/auth/register` | Create an analyst account (rate-limited; 403 when `REGISTRATION_ENABLED=false`; password at least 12 characters, not a common one) |
 | POST | `/auth/login` | Log in, returns a JWT access token (rate-limited, lockout) |
 | GET | `/auth/me` | Current user, with role and status from the database |
 | POST | `/auth/change-password` | Change your own password; signs out other sessions, returns a new token |
@@ -1024,6 +1064,7 @@ Interactive docs: http://127.0.0.1:8000/docs
 | `GCP_NLP_API_KEY` | – | Optional; used only with `NLP_MODE=spacy+gcp` (sent in a header) |
 | `MAX_UPLOAD_MB` | `5` | Largest accepted upload |
 | `ALLOWED_EXTENSIONS` | `txt,log,json,csv,xml,md,pdf` | Accepted upload types (keep the frontend picker in sync) |
+| `REGISTRATION_ENABLED` | `true` | `false`: `/auth/register` returns 403 and the web app hides Sign Up; admins still add users |
 | `PDF_MAX_PAGES` / `PDF_TIMEOUT` / `PDF_MAX_CHARS` / `PDF_MEMORY_MB` | `50` / `20` / `500000` / `512` | PDF extraction limits (see **PDF threat reports**) |
 | `DB_PATH` / `UPLOAD_DIR` | `smartyara.db` / `uploads` | Database file and upload folder (the tests use temporary ones) |
 
@@ -1043,6 +1084,7 @@ python test_phase2d.py
 python test_pdf_upload.py
 python test_fixes_2d.py
 python test_siem_helper.py
+python test_security_fixes.py
 python test_phase1.py
 python test_phase2a.py
 python test_phase2b.py
@@ -1087,7 +1129,7 @@ flutter analyze
 
 | Problem | Fix |
 |---------|-----|
-| `uvicorn` not found | Run `python -m uvicorn main:app --reload --port 8000` |
+| `uvicorn` not found | Run `python -m uvicorn main:app --reload --port 8000 --no-server-header` |
 | `flutter` not found | Add Flutter SDK `bin` to PATH and restart PowerShell |
 | Cannot fetch `http://127.0.0.1:8000/auth/login` | Ensure backend is running on port 8000 |
 | CORS error in Flutter web | Verify backend is live and running at `http://127.0.0.1:8000` |
@@ -1099,7 +1141,7 @@ flutter analyze
 
 cd C:\Users\ctcom\OneDrive\Documents\GitHub\SmartYara\backend
 python -m pip install -r requirements.txt
-python -m uvicorn main:app --reload --port 8000
+python -m uvicorn main:app --reload --port 8000 --no-server-header
 
 
 cd C:\Users\ctcom\OneDrive\Documents\GitHub\SmartYara\frontend
