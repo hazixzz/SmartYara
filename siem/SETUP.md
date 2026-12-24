@@ -45,6 +45,77 @@ sudo -n /usr/local/sbin/smartyara-siem status     # must work without a password
 
 Take a VM snapshot before step 2 (we used `before-smartyara-config`).
 
+### Updating the helper (a new release)
+
+The helper carries the SHA-256 hashes of this release's configuration (see
+**Security** below), so it is updated whenever `yara.sh`, the decoder, the
+rules or the `ossec.conf` blocks change:
+
+```powershell
+python siem/wazuh/apply.py --pin-helper   # writes the hashes, prints the helper's SHA-256
+```
+
+Then copy `siem/wazuh/smartyara-siem` to the VM (LF line endings, as in git),
+check its hash against the one printed and install it:
+
+```bash
+sha256sum ~/smartyara-siem                 # must equal the printed SHA-256
+sudo install -o root -g root -m 0755 ~/smartyara-siem /usr/local/sbin/smartyara-siem
+sha256sum /usr/local/sbin/smartyara-siem   # same value
+sudo -n /usr/local/sbin/smartyara-siem status
+```
+
+`apply.py` compares the installed helper's hash with the repository's before
+staging anything and stops if they differ (the old helper would install, the
+new one would refuse, so they must match).
+
+## Security
+
+**The problem this addresses.** Wazuh runs `yara.sh`, the decoders, the rules
+and the commands in `ossec.conf` as root. The first helper installed whatever
+`haziq` staged in `~/smartyara-stage/config/`, so anyone with haziq's SSH key
+could get passwordless root on the SIEM VM.
+
+**Pinned configuration (current helper).** `install-config` accepts only this
+release's files and changes nothing otherwise:
+
+- `yara.sh` must match `PIN_YARA_SH` (its SHA-256);
+- `local_decoder.xml`, `local_rules.xml` and `ossec.conf` must be **the
+  original file** (the root-owned backup `*.orig` taken at the first install,
+  or the live file before that) **plus exactly the pinned SmartYARA blocks**:
+  one decoder block, one rules block, and in `ossec.conf` the FIM block
+  followed by the active-response block (with or without its `<localfile>`),
+  each compared by SHA-256. Anything else (an extra `<command>`, a changed
+  `<executable>`, another rule, a missing or duplicated block, an edited
+  original line) is refused;
+- the staged files are first copied into a root-only folder (`/run/...`), and
+  checked and installed from those copies, so they can't be swapped between
+  the check and the install. All checks run before the backup or any install
+  step. The check is a small Python script embedded in the helper
+  (`python3 -I`), the same code `backend/test_siem_helper.py` runs on genuine
+  and tampered files.
+
+**What `haziq` can still do (remaining trust):**
+
+- run the 9 fixed subcommands without a password: `status`, `show-config`,
+  `install-config`, `undo-config`, `sync-rules`, `restart`, `test-config`,
+  `logs`, `root-ca`. They take no arguments; the worst outcomes are a
+  restart of `wazuh-manager`, removing the SmartYARA configuration
+  (`undo-config`) or re-installing the pinned one, and reading the Wazuh
+  configuration and logs;
+- deploy YARA rules (`sync-rules`). Rules are data, not code: each file must
+  compile with `yara`, contain no `include`, be at most 100 KB, be a regular
+  file with a safe name, and is scanned by `yara.sh` (YARA never executes a
+  rule). A bad rule can at worst cause false alerts or missed detections;
+- read the indexer's public root certificate (`root-ca`).
+
+**In production** this would not be done with a sudo helper on the manager:
+rules and configuration would go through Wazuh's own API (centralised
+configuration and rule / decoder files managed by the manager, with RBAC) or
+a configuration-management tool (Ansible, Puppet, Salt) pushing reviewed,
+signed changes from version control, with the SmartYARA service holding only
+an API role that can update rule files.
+
 ## 2. Apply the Wazuh configuration (from Windows, repository root)
 
 ```powershell

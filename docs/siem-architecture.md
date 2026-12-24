@@ -123,6 +123,47 @@ deploy any user's approved rule); with `LAB_ACCESS=all` the rule's owner can.
 7. Audit log: `rule_deploy` entry.
 8. Optional: `sudo -n /usr/local/sbin/smartyara-siem status` in a terminal (services, deployed rules with sha256).
 
+## Security
+
+**Privilege boundary.** SmartYARA never logs in to the Ubuntu VM as root. It
+uses the account `haziq` (key-only SSH, host checked against the lab subnet,
+`LAB_ENABLED` / `LAB_ACCESS` switch). All root work goes through one helper,
+`/usr/local/sbin/smartyara-siem`, which `haziq` may run without a password
+for 9 fixed subcommands only (sudoers drop-in, no arguments, no `ALL`).
+
+**Pinned configuration.** Wazuh runs `yara.sh`, decoders, rules and
+`ossec.conf` commands as root, so installing them is the dangerous step. The
+helper's `install-config` therefore accepts only this release's files:
+`yara.sh` must match a SHA-256 embedded in the helper, and the decoder, rules
+and `ossec.conf` must be the VM's original file (root-owned backup) plus
+exactly the pinned SmartYARA blocks (each block compared by SHA-256, in the
+expected order). The staged files are copied into a root-only folder first
+and checked and installed from those copies; any mismatch is refused before
+anything on disk changes. `apply.py --pin-helper` computes the hashes when a
+new release is built and prints the helper's own SHA-256, which the VM owner
+compares before installing it (`siem/SETUP.md`). Without this pinning,
+anyone with haziq's SSH key could have staged their own `yara.sh` or an
+`ossec.conf` command and gained root.
+
+**Remaining trust.**
+- `haziq` can still run the 9 fixed subcommands: at worst restart
+  `wazuh-manager`, remove the SmartYARA configuration or re-install the
+  pinned one, and read the Wazuh configuration, logs and the indexer's public
+  root certificate.
+- YARA rules (`sync-rules`) are **data**, not code: compiled with `yara`,
+  `include` refused, at most 100 KB, regular files with safe names; YARA
+  never executes a rule. A bad rule can cause false alerts or missed
+  detections, not code execution.
+- The indexer credentials are sent to `curl` on stdin over SSH and never
+  appear on a command line.
+
+**In production** the SIEM would not be changed through a sudo helper on the
+manager: rules and configuration would be pushed through Wazuh's API
+(centralised rule / decoder files and configuration, with RBAC) or by a
+configuration-management tool (Ansible, Puppet, Salt) from reviewed, signed
+commits, and SmartYARA would hold only an API role allowed to update rule
+files.
+
 ## Where the code is
 
 | Part | Location |
@@ -134,3 +175,4 @@ deploy any user's approved rule); with `LAB_ACCESS=all` the rule's owner can.
 | Command line | `siem/deploy_rules.py`, `siem/siem_test.py`, `siem/import_env1_rule.py` |
 | UI | `frontend/lib/screens/automated_review_panel.dart`, `rule_review_screen.dart` |
 | Tests (SSH and indexer mocked) | `backend/test_phase3b.py` |
+| Tests of the helper's pinned configuration (genuine and tampered files) | `backend/test_siem_helper.py` |

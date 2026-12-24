@@ -1041,6 +1041,8 @@ database, their own test-only secrets, and never call Gemini or Ollama):
 python test_indicators.py
 python test_phase2d.py
 python test_pdf_upload.py
+python test_fixes_2d.py
+python test_siem_helper.py
 python test_phase1.py
 python test_phase2a.py
 python test_phase2b.py
