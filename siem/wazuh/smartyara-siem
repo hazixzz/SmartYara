@@ -9,6 +9,16 @@
 # siem/wazuh/apply.py and siem/deploy_rules.py over SSH), checks them, and
 # writes ONLY the Wazuh/YARA paths listed here. It never executes a staged
 # file itself (yara.sh is run by Wazuh's active response after install).
+#
+# PINNED CONFIGURATION. Wazuh runs yara.sh, the decoders, the rules and
+# ossec.conf commands as root, so install-config accepts ONLY this release's
+# files: yara.sh must match PIN_YARA_SH, and the staged local_decoder.xml /
+# local_rules.xml / ossec.conf must be the original file (the backup taken
+# at the first install) plus exactly the pinned SmartYARA blocks. Anything
+# else is refused before anything on disk changes. The staged files are
+# first copied into a root-only folder and checked and installed from there,
+# so they can't be swapped in between. Rule files (sync-rules) are data:
+# compiled, include-free, size-limited, regular files only.
 set -euo pipefail
 umask 027
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -27,7 +37,56 @@ RUL=$OSSEC/etc/rules/local_rules.xml
 INSTALL_TAR=/home/haziq/wazuh-install-files.tar
 MAX_RULE_BYTES=102400
 
+# BEGIN PINNED HASHES (written by: python siem/wazuh/apply.py --pin-helper; do not edit)
+PIN_YARA_SH="c9a0c5e7bec2d3e8274995b8b3bbf732fb62fe117166c9c68e202c6cbefd1107"
+PIN_DECODER="269621196534ab466a03248c55c4373682a158438025a3ae232c736fad5faca9"
+PIN_RULES="4ced78b9bf3e98be811a9713bfec2145d431282c50ffc9094dcee4fef8262063"
+PIN_OSSEC="31fd5558f1ba34b6d4b2210ee246892c42a42392e3249ba8b3f3f7c7ecb0ea93;4298bddc780fb4f663f899ae09fe658c4f96781c8c797bb22209bc2acf5d6d3b,be821b478688f349a92206d18cc9a36499e6434ddc3faa008d6d65dba654862f"
+# END PINNED HASHES
+
 die() { echo "smartyara-siem: $*" >&2; exit 1; }
+
+# verify_staged KIND STAGED ORIGINAL PINS: exit 0 only for this release's file.
+#   KIND file: the whole file's SHA-256 is one of PINS (comma list)
+#   KIND blocks: STAGED is ORIGINAL plus SmartYARA blocks; PINS is one group
+#     per expected block, in order (";"), each a comma list of allowed SHA-256
+#     values; everything outside the blocks must equal ORIGINAL (blocks of an
+#     older release in ORIGINAL are ignored; trailing whitespace too)
+verify_staged() {
+    python3 -I - "$@" <<'PY'
+# BEGIN VERIFIER
+import hashlib, re, sys
+kind, staged_path, original_path, pins = sys.argv[1:5]
+BLOCK = re.compile(r"[ \t]*<!-- SMARTYARA BEGIN.*?<!-- SMARTYARA END -->[ \t]*\n?", re.S)
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+with open(staged_path, "rb") as f:
+    data = f.read()
+if kind == "file":
+    sys.exit(0 if pins and sha(data) in pins.split(",") else 1)
+try:
+    staged = data.decode("utf-8")
+    with open(original_path, "rb") as f:
+        original = f.read().decode("utf-8")
+except (OSError, UnicodeDecodeError):
+    sys.exit(1)
+groups = [g.split(",") for g in pins.split(";") if g]
+blocks = BLOCK.findall(staged)
+if not groups or len(blocks) != len(groups):
+    sys.exit(1)
+for block, allowed in zip(blocks, groups):
+    if sha(block.encode("utf-8")) not in allowed:
+        sys.exit(1)
+if BLOCK.sub("", staged).rstrip() != BLOCK.sub("", original).rstrip():
+    sys.exit(1)
+sys.exit(0)
+# END VERIFIER
+PY
+}
+
+# the original a staged config file is checked against: the backup taken at
+# the first install, or (before that) the live file
+original_of() { if [ -e "$BACKUP/$1.orig" ]; then echo "$BACKUP/$1.orig"; else echo "$2"; fi; }
 
 # a staged file must be a regular file, not a symlink
 regular() { [ -f "$1" ] && [ ! -L "$1" ] || die "$1 is missing or not a regular file"; }
@@ -96,12 +155,30 @@ show-config)
     echo "=====SMARTYARA-END"
     ;;
 install-config)
-    for f in yara.sh local_decoder.xml local_rules.xml ossec.conf; do regular "$STAGE/config/$f"; done
+    [ -n "$PIN_YARA_SH" ] && [ -n "$PIN_OSSEC" ] || die "this helper has no pinned hashes; refused"
+    # copy into a root-only folder first: check and install the copies
+    work=$(mktemp -d /run/smartyara-config.XXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    for f in yara.sh local_decoder.xml local_rules.xml ossec.conf; do
+        regular "$STAGE/config/$f"
+        cp --no-dereference -- "$STAGE/config/$f" "$work/$f"
+        [ -f "$work/$f" ] && [ ! -L "$work/$f" ] || die "$f is not a regular file"
+    done
+    verify_staged file "$work/yara.sh" - "$PIN_YARA_SH" \
+        || die "yara.sh is not this release's (SHA-256 mismatch); refused, nothing changed"
+    verify_staged blocks "$work/local_decoder.xml" "$(original_of local_decoder.xml "$DEC")" \
+        "$PIN_DECODER" \
+        || die "local_decoder.xml is not the original plus the pinned SmartYARA block; refused, nothing changed"
+    verify_staged blocks "$work/local_rules.xml" "$(original_of local_rules.xml "$RUL")" \
+        "$PIN_RULES" \
+        || die "local_rules.xml is not the original plus the pinned SmartYARA block; refused, nothing changed"
+    verify_staged blocks "$work/ossec.conf" "$(original_of ossec.conf "$CONF")" "$PIN_OSSEC" \
+        || die "ossec.conf is not the original plus the pinned SmartYARA blocks; refused, nothing changed"
     backup_originals
-    install -o root -g wazuh -m 0750 "$STAGE/config/yara.sh" "$AR"
-    replace_keep_owner "$STAGE/config/local_decoder.xml" "$DEC"
-    replace_keep_owner "$STAGE/config/local_rules.xml" "$RUL"
-    replace_keep_owner "$STAGE/config/ossec.conf" "$CONF"
+    install -o root -g wazuh -m 0750 "$work/yara.sh" "$AR"
+    replace_keep_owner "$work/local_decoder.xml" "$DEC"
+    replace_keep_owner "$work/local_rules.xml" "$RUL"
+    replace_keep_owner "$work/ossec.conf" "$CONF"
     install -d -o root -g wazuh -m 0750 "$YARA_DIR" "$YARA_DIR/rules" "$RULES_DIR"
     install -d -o "$TEST_OWNER" -g "$TEST_OWNER" -m 0750 "$TEST_DIR"
     if ! test_config; then
