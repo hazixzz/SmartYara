@@ -78,6 +78,26 @@ class ApiService {
     throw _error(response, 'Login failed');
   }
 
+  // The server's password rule (shown under new-password fields) and whether
+  // self-registration is on. Updated from GET /auth/config; these defaults
+  // match the server's and are used if it can't be reached.
+  static String passwordRule =
+      'Passwords need at least 12 characters and must not be a common password.';
+  static bool registrationEnabled = true;
+
+  static Future<void> loadAuthConfig() async {
+    try {
+      final response = await http.get(Uri.parse('$baseUrl/auth/config'));
+      if (response.statusCode == 200) {
+        final d = jsonDecode(response.body) as Map<String, dynamic>;
+        passwordRule = '${d['password_rule'] ?? passwordRule}';
+        registrationEnabled = d['registration_enabled'] != false;
+      }
+    } catch (_) {
+      // keep the defaults; the server still enforces both rules
+    }
+  }
+
   static Future<Map<String, dynamic>> register(
       String username, String password) async {
     final response = await http.post(

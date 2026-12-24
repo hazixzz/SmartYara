@@ -87,7 +87,10 @@ class _UsersScreenState extends State<UsersScreen> {
           controller: controller,
           obscureText: true,
           autofocus: true,
-          decoration: const InputDecoration(labelText: 'New password'),
+          decoration: InputDecoration(
+              labelText: 'New password',
+              helperText: ApiService.passwordRule,
+              helperMaxLines: 2),
           onSubmitted: (v) => Navigator.pop(ctx, v),
         ),
         actions: [
@@ -304,7 +307,10 @@ class _CreateUserDialogState extends State<_CreateUserDialog> {
           TextField(
             controller: _password,
             obscureText: true,
-            decoration: const InputDecoration(labelText: 'Password'),
+            decoration: InputDecoration(
+                labelText: 'Password',
+                helperText: ApiService.passwordRule,
+                helperMaxLines: 2),
           ),
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(

@@ -13,7 +13,21 @@ class _LoginScreenState extends State<LoginScreen> {
   final _passCtrl = TextEditingController();
   bool _loading = false;
   bool _isRegister = false;
+  bool _registrationEnabled = ApiService.registrationEnabled;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    // registration can be switched off on the server (REGISTRATION_ENABLED)
+    ApiService.loadAuthConfig().then((_) {
+      if (!mounted) return;
+      setState(() {
+        _registrationEnabled = ApiService.registrationEnabled;
+        if (!_registrationEnabled) _isRegister = false;
+      });
+    });
+  }
 
   Future<void> _submit() async {
     setState(() { _loading = true; _error = null; });
@@ -79,14 +93,16 @@ class _LoginScreenState extends State<LoginScreen> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Row(
-                  children: [
-                    Expanded(child: _buildModeTab(false, 'Sign In')),
-                    const SizedBox(width: 12),
-                    Expanded(child: _buildModeTab(true, 'Sign Up')),
-                  ],
-                ),
-                const SizedBox(height: 28),
+                if (_registrationEnabled) ...[
+                  Row(
+                    children: [
+                      Expanded(child: _buildModeTab(false, 'Sign In')),
+                      const SizedBox(width: 12),
+                      Expanded(child: _buildModeTab(true, 'Sign Up')),
+                    ],
+                  ),
+                  const SizedBox(height: 28),
+                ],
                 Container(
                   width: 72,
                   height: 72,
@@ -122,6 +138,12 @@ class _LoginScreenState extends State<LoginScreen> {
                 const SizedBox(height: 16),
                 _buildField(_passCtrl, 'Password', Icons.lock_outline,
                     obscure: true),
+                if (_isRegister)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(ApiService.passwordRule,
+                        style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                  ),
                 const SizedBox(height: 12),
 
                 if (_error != null)
@@ -166,17 +188,21 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                 ),
                 const SizedBox(height: 18),
-                TextButton(
-                  onPressed: () => setState(() {
-                    _isRegister = !_isRegister; _error = null;
-                  }),
-                  child: Text(
-                    _isRegister
-                        ? 'Already have an account? Sign in'
-                        : 'New here? Create an account',
-                    style: TextStyle(color: _accentColor, fontSize: 14),
-                  ),
-                ),
+                if (_registrationEnabled)
+                  TextButton(
+                    onPressed: () => setState(() {
+                      _isRegister = !_isRegister; _error = null;
+                    }),
+                    child: Text(
+                      _isRegister
+                          ? 'Already have an account? Sign in'
+                          : 'New here? Create an account',
+                      style: TextStyle(color: _accentColor, fontSize: 14),
+                    ),
+                  )
+                else
+                  const Text('New accounts are created by an administrator.',
+                      style: TextStyle(color: Colors.white38, fontSize: 13)),
               ],
             ),
           ),

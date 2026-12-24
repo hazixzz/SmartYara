@@ -406,7 +406,10 @@ class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
           TextField(
             controller: widget.next,
             obscureText: true,
-            decoration: const InputDecoration(labelText: 'New password'),
+            decoration: InputDecoration(
+                labelText: 'New password',
+                helperText: ApiService.passwordRule,
+                helperMaxLines: 2),
             onSubmitted: (_) => _save(),
           ),
           const Padding(
