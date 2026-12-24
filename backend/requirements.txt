@@ -9,7 +9,7 @@ yara-x==1.23.0
 python-dotenv==1.2.2
 bcrypt==5.0.0
 slowapi==0.1.10
-cryptography==48.0.0
+cryptography==50.0.0
 numpy>=1.26
 plyara==2.2.8
 # Phase 2D: local NLP (no API key; offline once installed)
