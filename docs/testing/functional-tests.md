@@ -125,7 +125,10 @@ Wording that a new analyst may not understand, found in the walkthrough:
   words ("Not applicable", "Registry key"), "lint" → "style checks", "NLP
   Extract" / "LLM Generate" → "Find indicators" / "AI writes rule", and plainer
   reasons for the condition, meta, file-type and `wide` checks. The walkthrough
-  found none of the old terms on any screen afterwards.
+  found none of the old terms on any screen afterwards. NLP was then put back
+  on screen as the project's own term: "Find indicators (NLP)", "NLP: spaCy",
+  and Found by "NLP" / "Pattern (regex)" / "NLP + pattern" (checked in the
+  browser walkthrough).
 - Fixed afterwards (bug): after approving, the dashboard still showed the rule
   as Draft until it was reloaded. It now reloads whenever the user returns to
   it. Walkthrough step "back on the dashboard: the approval shows without a

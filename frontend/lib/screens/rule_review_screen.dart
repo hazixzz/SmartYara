@@ -804,7 +804,7 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
                   color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
           const SizedBox(width: 10),
           if (_artifact['nlp_mode'] != null)
-            Text('Text analysis: ${_artifact['nlp_mode']}',
+            Text('NLP: ${nlpModeName('${_artifact['nlp_mode']}')}',
                 style: const TextStyle(color: Colors.white38, fontSize: 11)),
         ]),
         if (entities != null) ...[
@@ -824,7 +824,7 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
             columnWidths: const {
               0: FixedColumnWidth(110),
               1: FlexColumnWidth(),
-              2: FixedColumnWidth(70),
+              2: FixedColumnWidth(105),
               3: FixedColumnWidth(150),
             },
             defaultVerticalAlignment: TableCellVerticalAlignment.middle,
@@ -843,9 +843,9 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
                 final color = _indicatorColor('${ind['type'] ?? ''}');
                 final value = '${ind['value']}';
                 final foundBy = switch (ind['found_by']) {
-                  'nlp' => 'text analysis',
-                  'regex' => 'pattern match',
-                  'both' => 'both',
+                  'nlp' => 'NLP',
+                  'regex' => 'Pattern (regex)',
+                  'both' => 'NLP + pattern',
                   _ => '-',
                 };
                 final context = ind['context'] as String?;

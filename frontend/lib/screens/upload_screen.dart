@@ -176,7 +176,7 @@ class _UploadScreenState extends State<UploadScreen> {
                   _pipeStep(Icons.upload_file, 'Upload'),
                   const Icon(Icons.arrow_forward,
                       color: Colors.white24, size: 14),
-                  _pipeStep(Icons.search, 'Find indicators'),
+                  _pipeStep(Icons.search, 'Find indicators (NLP)'),
                   const Icon(Icons.arrow_forward,
                       color: Colors.white24, size: 14),
                   _pipeStep(Icons.smart_toy, 'AI writes rule'),

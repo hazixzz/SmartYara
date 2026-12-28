@@ -41,3 +41,12 @@ String verdictName(dynamic v) => switch ('$v') {
       'null' => '-',
       _ => '$v'.replaceAll('_', ' '),
     };
+
+/// NLP mode stored on the artifact (spacy | regex | spacy+gcp).
+String nlpModeName(String? v) => switch (v) {
+      'spacy' => 'spaCy',
+      'regex' => 'pattern (regex) only, spaCy not available',
+      'spacy+gcp' => 'spaCy + Google Cloud NLP',
+      null || 'null' => '-',
+      _ => '$v',
+    };
