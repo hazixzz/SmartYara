@@ -119,13 +119,17 @@ Wording that a new analyst may not understand, found in the walkthrough:
   (TI_ENABLED=false)" now reads "…turned off on this server", the providers
   line reads "off on this server", and "no clean-file corpus configured
   (BENIGN_DIR)" now reads "no collection of clean files on this server".
-- Reported, not changed:
-  - Technical terms on Rule Review: "tier policy, no weak-only", "lint",
-    "FP risk", "Target: windows_pe", "not_applicable", "missing: target_type,
-    confidence", "no `wide` on $s0…", and the pipeline step names "NLP
-    Extract" and "LLM Generate".
-  - A bug, not wording: after approving, the dashboard still shows the rule as
-    Draft ("0 Approved Rules") until it is reloaded. History is correct.
+- Fixed afterwards (display text only; API fields, stored values, rule text
+  and checks unchanged): "FP risk" → "False alarm risk", "Target: windows_pe"
+  → "Target: Windows program", threat-intel verdicts and string kinds in plain
+  words ("Not applicable", "Registry key"), "lint" → "style checks", "NLP
+  Extract" / "LLM Generate" → "Find indicators" / "AI writes rule", and plainer
+  reasons for the condition, meta, file-type and `wide` checks. The walkthrough
+  found none of the old terms on any screen afterwards.
+- Fixed afterwards (bug): after approving, the dashboard still showed the rule
+  as Draft until it was reloaded. It now reloads whenever the user returns to
+  it. Walkthrough step "back on the dashboard: the approval shows without a
+  reload": Pass (8 of 8 steps).
 
 Not covered here (they need the lab VMs, switched off for these runs):
 running Environment 1 (Kali analysis lab) and Environment 2 (Ubuntu SIEM)

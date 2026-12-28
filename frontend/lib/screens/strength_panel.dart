@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
+import '../services/display_names.dart';
 
 const _panel = Color(0xFF112240);
 const _cyan = Color(0xFF00D4FF);
 const _green = Color(0xFF00FF88);
 
-// The "Strength" panel on Rule Review: FP risk, confidence, target family
+// The "Strength" panel on Rule Review: false alarm risk, confidence, target family
 // and type, the benign-scan result, every string with its kind, tier,
 // threat-intel verdict and benign hits, and the ATT&CK mapping with evidence.
 class StrengthPanel extends StatelessWidget {
@@ -94,12 +95,12 @@ class StrengthPanel extends StatelessWidget {
           const SizedBox(height: 8),
           Wrap(spacing: 8, runSpacing: 8, children: [
             // "low (estimated)" until a Kali analysis lab test measures it ("low (tested)")
-            _badge('FP risk: ${intel['fp_risk_label'] ?? intel['fp_risk'] ?? '?'}',
+            _badge('False alarm risk: ${intel['fp_risk_label'] ?? intel['fp_risk'] ?? '?'}',
                 levelColor(intel['fp_risk']), intel['fp_risk_reason']),
             _badge('Confidence: ${intel['confidence'] ?? '?'}',
                 levelColor(intel['confidence'], goodIsHigh: true),
                 intel['confidence_reason'] as String?),
-            _badge('Target: ${intel['target_type'] ?? 'unknown'}', _cyan,
+            _badge('Target: ${targetTypeName(intel['target_type'])}', _cyan,
                 intel['target_type_reason']),
             if (family['name'] != null)
               _badge('Family: ${family['name']}', Colors.purpleAccent,
@@ -211,8 +212,8 @@ class StrengthPanel extends StatelessWidget {
     final hits = (scan['hits'] as List? ?? []);
     final tightening = scan['tightening'] as Map?;
     final text = StringBuffer(
-        'Benign scan: ${hits.length} match(es) in ${scan['files_scanned']} clean files'
-        ' (corpus of ${corpus['files'] ?? '?'})');
+        'Clean-file scan: ${hits.length} match(es) in ${scan['files_scanned']} clean files'
+        ' (collection of ${corpus['files'] ?? '?'})');
     if (tightening != null) {
       text.write('. At generation it matched ${(tightening['first_scan_hits'] as List).length}'
           ' clean file(s); ${tightening['action']}; then '
@@ -242,7 +243,7 @@ class StrengthPanel extends StatelessWidget {
           DataColumn(label: Text('STRING')),
           DataColumn(label: Text('VALUE')),
           DataColumn(label: Text('KIND')),
-          DataColumn(label: Text('TIER')),
+          DataColumn(label: Text('STRENGTH')),
           DataColumn(label: Text('THREAT INTEL')),
           DataColumn(label: Text('CLEAN FILES'), numeric: true),
         ],
@@ -263,7 +264,7 @@ class StrengthPanel extends StatelessWidget {
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 11)),
               ),
             )),
-            DataCell(Text('${s['kind']}')),
+            DataCell(Text(stringKindName(s['kind']))),
             DataCell(Tooltip(
               message: '${s['tier_reason'] ?? ''}',
               child: Text('${s['tier']}',
@@ -278,7 +279,7 @@ class StrengthPanel extends StatelessWidget {
                 ...List<String>.from(ti['notes'] ?? []),
               ].join('\n'),
               child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Text('${ti['verdict'] ?? '-'}',
+                Text(verdictName(ti['verdict']),
                     style: TextStyle(color: verdictColor(ti['verdict']))),
                 if (sources.isNotEmpty)
                   Text('  (${sources.map((x) => x['provider']).join(', ')})',

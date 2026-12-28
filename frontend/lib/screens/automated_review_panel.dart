@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../services/display_names.dart';
 
 const _panel = Color(0xFF112240);
 const _cyan = Color(0xFF00D4FF);
@@ -151,7 +152,7 @@ class AutomatedReviewPanel extends StatelessWidget {
             _confidenceLine(confidence),
             const SizedBox(height: 10),
             _environmentLine(staticValidationName, v['status'] as String?,
-                'inside SmartYARA: compile, lint, strength, clean files, threat intel'),
+                'inside SmartYARA: compile, style checks, strength, clean files, threat intel'),
             // The server decides per lab what this user sees (lab_view): a lab
             // the user can't use and that has no result is left out.
             if (v['kali_lab'] != null) ...[
@@ -459,7 +460,7 @@ class _RuleTabs extends StatelessWidget {
               return SingleChildScrollView(
                 padding: const EdgeInsets.only(top: 10),
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text('${r['name']}  ·  target ${r['target_type'] ?? 'unknown'}  ·  '
+                  Text('${r['name']}  ·  target ${targetTypeName(r['target_type'])}  ·  '
                       'confidence ${r['confidence'] ?? '?'}',
                       style: const TextStyle(color: Colors.white70, fontSize: 12)),
                   const SizedBox(height: 6),

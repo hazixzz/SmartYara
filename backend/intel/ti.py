@@ -325,7 +325,8 @@ def verdict_for(kind: str, results: dict[str, dict], target_family: Optional[str
     """Combine provider results into one verdict with evidence."""
     if kind not in TI_KINDS:
         return {"verdict": "not_applicable", "checked": False, "families": [], "sources": [],
-                "notes": [f"{kind} strings can't be verified by IOC feeds (behavioural)"]}
+                "notes": [f"{kind.replace('_', ' ')} strings can't be checked by threat-intel "
+                          f"feeds (they describe behaviour, not a known bad item)"]}
     answered = {p: r for p, r in results.items() if r["status"] in ("found", "not_found")}
     found = {p: r for p, r in answered.items() if r["status"] == "found"}
     notes = [f"{p}: {r['detail']}" for p, r in results.items()

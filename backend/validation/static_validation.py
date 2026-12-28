@@ -29,7 +29,7 @@ from typing import Optional
 import rule_builder as rb
 from intel.classify import brittle_reason
 from intel.confidence import calibrate
-from intel.filetype import TYPE_GUARDS, guard_in_condition
+from intel.filetype import TYPE_GUARDS, guard_in_condition, type_label
 from validation.environments import (ROW_KALI_LAB, ROW_LABELS, ROW_UBUNTU_SIEM, STATIC)
 from yara_safe import INCLUDE_MESSAGE, clean_error, has_include, safe_compile, yara_x_compiler
 
@@ -143,7 +143,8 @@ def _condition_check(block: dict, strings: list[dict]) -> dict:
                          f"will be missed")
     status = "fail" if problems else "warn" if warns else "pass"
     reason = "; ".join(problems + warns) or (
-        f"needs {check['n_required']} string(s); weak strings can't match on their own")
+        f"needs {check['n_required']} string(s) to match; common (weak) strings can't "
+        f"match on their own")
     return _check("condition", "Condition strength", status, reason,
                   {"condition": cond, "n_required": check["n_required"],
                    "tiers": {t: sum(1 for i in ids if tiers[i] == t)
@@ -164,24 +165,25 @@ def _file_type_check(block: dict, meta: dict) -> dict:
         # the rule's own meta claims the type: the missing check is an error;
         # SmartYARA only guessed it (e.g. a hand-written rule): a warning
         return _check("file_type", "File-type targeting", "fail" if stated else "warn",
-                      f"target is {ttype}"
+                      f"target is {type_label(ttype)}"
                       + (" (from the rule's meta)" if stated else " (guessed from the strings)")
-                      + " but the condition has no matching magic-byte check",
+                      + " but the condition doesn't check the file's type (its first bytes)",
                       {"target_type": ttype})
     if not expected_magic and guard_type != "unknown":
         return _check("file_type", "File-type targeting", "fail",
-                      f"target is {ttype}, which has no magic bytes, but the condition "
-                      f"checks for {guard_type}", {"target_type": ttype})
+                      f"target is {type_label(ttype)}, which has no fixed first bytes, but "
+                      f"the condition checks for {type_label(guard_type)}",
+                      {"target_type": ttype})
     if ttype == "unknown":
         return _check("file_type", "File-type targeting", "warn",
                       "no file type decided, so the rule has no file-type check and can "
                       "match any file", {"target_type": ttype, "reason": reason})
     if not expected_magic and "filesize" not in block["condition"]:
         return _check("file_type", "File-type targeting", "warn",
-                      f"target is {ttype} but the condition has no size limit",
+                      f"target is {type_label(ttype)} but the condition has no file-size limit",
                       {"target_type": ttype})
     return _check("file_type", "File-type targeting", "pass",
-                  f"{ttype}, with the matching check in the condition"
+                  f"{type_label(ttype)}, and the condition checks for it"
                   + (f" ({reason})" if reason else ""), {"target_type": ttype})
 
 def _robustness_check(block: dict, strings: list[dict]) -> dict:
@@ -215,7 +217,8 @@ def _lint_items(name: str, text: str, meta: dict, block: dict, strings: list[dic
     required = list(REQUIRED_META) + (["malware_family"] if family else [])
     missing = [k for k in required if not str(meta.get(k, "")).strip()]
     items.append(_check("meta", "Required meta", "warn" if missing else "pass",
-                        f"missing: {', '.join(missing)}" if missing else "all required meta present",
+                        f"the rule's meta section is missing: {', '.join(missing)}" if missing
+                        else "all required meta present",
                         {"missing": missing}))
     literals = re.findall(r'(?m)^\s*\$(\w*)\s*=\s*(.+?)\s*$', text)
     seen, dupes = {}, []
@@ -240,10 +243,13 @@ def _lint_items(name: str, text: str, meta: dict, block: dict, strings: list[dic
                         "warn" if dupes or unused else "pass",
                         "; ".join(dupes + [f"${u} is not used" for u in unused])
                         or "no duplicates, every string is used"))
-    items.append(_check("or_true", "No `or true`", "fail" if check["has_true"] else "pass",
-                        "the condition contains `true`" if check["has_true"] else "no `true`"))
+    items.append(_check("or_true", "Condition can't match every file",
+                        "fail" if check["has_true"] else "pass",
+                        "the condition contains `true`, so it matches every file"
+                        if check["has_true"] else "it can't match every file"))
     lone = check["parsed"] and check["n_required"] == 0
-    items.append(_check("filetype_and", "File-type check only ANDed", "fail" if lone else "pass",
+    items.append(_check("filetype_and", "File-type check never matches on its own",
+                        "fail" if lone else "pass",
                         "a file-type check can match on its own" if lone
                         else "file-type checks are combined with AND"))
     strict = rb.is_over_strict(check["n_required"], len(ids))
@@ -265,10 +271,11 @@ def _lint_items(name: str, text: str, meta: dict, block: dict, strings: list[dic
         no_wide = [s["id"] for s in strings if s["string_type"] == "text"
                    and not re.search(rf'(?m)^\s*\${re.escape(s["id"])}\s*=.*\bwide\b', text)
                    and not rb.encoding_hint(s["value"], artifact_text)]
-        items.append(_check("encoding", "ascii wide for Windows text strings",
+        items.append(_check("encoding", "Windows text also matched as UTF-16",
                             "warn" if no_wide else "pass",
-                            f"no `wide` on {', '.join('$' + i for i in no_wide)} (Windows "
-                            f"programs often store text as UTF-16)" if no_wide
+                            f"{', '.join('$' + i for i in no_wide)} not marked `wide`: Windows "
+                            f"programs often store text as UTF-16 (2 bytes per letter); add "
+                            f"`ascii wide` to match both forms" if no_wide
                             else "text strings match ASCII and UTF-16"))
     else:
         items.append(_check("encoding", "Encoding", "pass",
@@ -520,7 +527,7 @@ CHECKLIST = [
     ("strings", "Strings relevant, grounded & robust",
      [("grounding", None), ("lint", ("duplicates", "short_strings", "brittle")),
       ("robustness", None)]),
-    ("condition", "Condition strength (tier policy, no weak-only)",
+    ("condition", "Condition strength (needs specific strings, not only common ones)",
      [("condition", None), ("lint", ("or_true", "filetype_and", "ratio"))]),
     ("no_fp", "No false positives on clean files", [("benign_scan", None)]),
     ("threat_intel", "IOCs verified by threat intel", [("threat_intel", None)]),

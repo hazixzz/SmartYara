@@ -38,7 +38,7 @@ class _UploadScreenState extends State<UploadScreen> {
           : '🔍 Extracting indicators with NLP...');
       await Future.delayed(const Duration(milliseconds: 500));
 
-      setState(() => _status = '🤖 Generating YARA rule with LLM...');
+      setState(() => _status = '🤖 AI is writing the YARA rule...');
       final result2 = await ApiService.uploadArtifact(
           file.name, file.bytes!);
 
@@ -176,10 +176,10 @@ class _UploadScreenState extends State<UploadScreen> {
                   _pipeStep(Icons.upload_file, 'Upload'),
                   const Icon(Icons.arrow_forward,
                       color: Colors.white24, size: 14),
-                  _pipeStep(Icons.search, 'NLP Extract'),
+                  _pipeStep(Icons.search, 'Find indicators'),
                   const Icon(Icons.arrow_forward,
                       color: Colors.white24, size: 14),
-                  _pipeStep(Icons.smart_toy, 'LLM Generate'),
+                  _pipeStep(Icons.smart_toy, 'AI writes rule'),
                   const Icon(Icons.arrow_forward,
                       color: Colors.white24, size: 14),
                   _pipeStep(Icons.verified, 'Validate'),

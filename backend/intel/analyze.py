@@ -17,7 +17,7 @@ import rule_builder as rb
 from intel import attack
 from intel.classify import classify_string, context_kind, tier_for
 from intel.confidence import calibrate
-from intel.filetype import TARGET_TYPES, detect_target_type, guard_in_condition
+from intel.filetype import TARGET_TYPES, detect_target_type, guard_in_condition, type_label
 from intel.ti import TIConfig, family_key, lookup_strings, same_family
 from validation.benign_scan import BenignCorpus
 
@@ -161,10 +161,11 @@ async def analyze_rule(rule_text: str, *, artifact_text: str = "",
             benign_hits=len(rule_hits) if scan.get("available") else None,
             static_ok=not problems, static_problems=problems)
         blocks.append({"name": r["name"], "target_type": ttype,
-                       "target_type_reason": (f"{ttype}: from the condition's magic-byte check"
+                       "target_type_reason": (f"{type_label(ttype)}: the condition checks "
+                                              f"the file's first bytes"
                                               if guard_type != "unknown" else
-                                              f"{ttype}: from the rule's meta" if ttype == stated
-                                              else detected["reason"]),
+                                              f"{type_label(ttype)}: from the rule's meta"
+                                              if ttype == stated else detected["reason"]),
                        "condition": r["condition"], "confidence": confidence,
                        "confidence_reason": confidence_reason, "tier_level": tier_level,
                        "fp_risk": fp, "fp_risk_reason": fp_reason,

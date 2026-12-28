@@ -10,6 +10,14 @@ import re
 
 TARGET_TYPES = ("windows_pe", "linux_elf", "script", "document", "ransom_note", "memory",
                 "unknown")
+# how each type is named in messages (display only; the values above are stored)
+TYPE_LABELS = {"windows_pe": "a Windows program", "linux_elf": "a Linux program",
+               "script": "a script", "document": "a document",
+               "ransom_note": "a ransom note", "memory": "a memory image",
+               "unknown": "an unknown file type"}
+
+def type_label(t) -> str:
+    return TYPE_LABELS.get(t, str(t))
 
 # condition guard per type: magic bytes and a size limit; scripts and notes
 # have no magic bytes, so only a size limit
@@ -101,7 +109,8 @@ def detect_target_type(strings: list[dict], artifact_text: str = "") -> dict:
                 "rule has no magic-byte check", "split": False, "scores": scores}
     if best == "ransom_note" and scores[binary] >= 3:
         best = binary   # the binary is the main target; the note gets its own rule
-    reason = f"{best}: " + "; ".join(reasons[best])
+    reason = f"{TYPE_LABELS.get(best, best)[0].upper()}{TYPE_LABELS.get(best, best)[1:]}: " \
+        + "; ".join(reasons[best])
     if split:
         reason += f" (plus a separate ransom-note rule: {'; '.join(reasons['ransom_note'])})"
     return {"type": best, "reason": reason, "split": split, "scores": scores}
