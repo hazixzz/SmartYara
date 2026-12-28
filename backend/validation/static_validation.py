@@ -305,7 +305,7 @@ def _threat_intel(strings: list[dict], family: Optional[str], ti_providers: dict
     if unchecked_iocs and not iocs:
         return _check("threat_intel", "IOCs verified by threat intel", "warn",
                       f"threat-intel lookups were not run for {len(unchecked_iocs)} IOC(s) "
-                      f"(TI_ENABLED=false, or the analysis ran without threat intel)",
+                      f"(turned off on this server, or the analysis ran without threat intel)",
                       {"iocs": len(unchecked_iocs), "checked": 0})
     conflict = [s for s in iocs if s["ti"]["verdict"] == "verified_other_family"]
     verified = [s for s in iocs if s["ti"]["verdict"] == "verified_family"]
@@ -337,8 +337,8 @@ def _threat_intel(strings: list[dict], family: Optional[str], ti_providers: dict
               "file names, mutexes)"
     elif not checked:
         notes = [n for s in iocs for n in (s["ti"].get("notes") or [])]
-        if any("TI_ENABLED=false" in n for n in notes):
-            why = "threat-intel lookups are turned off (TI_ENABLED=false)"
+        if any("TI_ENABLED=false" in n or "turned off on this server" in n for n in notes):
+            why = "threat-intel lookups are turned off on this server"
         elif any("no ABUSECH_AUTH_KEY" in n or "no OTX_API_KEY" in n for n in notes) and \
                 not any(v == "ready" for v in (ti_providers or {}).values()):
             why = "no threat-intel API keys are set"
@@ -479,7 +479,7 @@ def run_static(rule_text: str, *, intel: dict, artifact_text: str = "",
         "fail" if hits else ("pass" if scan.get("available") else "warn"),
         (f"matches {len(hits)} clean file(s): " + ", ".join(h["file"] for h in hits[:5])) if hits
         else (f"no match in {scan.get('files_scanned')} clean files" if scan.get("available")
-              else "no clean-file corpus configured (BENIGN_DIR), so not scanned"),
+              else "no collection of clean files on this server, so not scanned"),
         {"files_scanned": scan.get("files_scanned"), "hits": hits[:20],
          "tightening": scan.get("tightening")}))
     checks.append(_threat_intel(intel.get("strings") or [], family, ti_providers or {}))

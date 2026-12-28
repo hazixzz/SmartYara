@@ -205,7 +205,7 @@ class StrengthPanel extends StatelessWidget {
   Widget _benignScanLine(Map<String, dynamic> scan, Map<String, dynamic> intel) {
     final corpus = Map<String, dynamic>.from(intel['benign_corpus'] ?? {});
     if (scan['available'] != true) {
-      return const Text('Benign scan: no clean-file corpus configured (BENIGN_DIR)',
+      return const Text('Clean-file scan: no collection of clean files on this server',
           style: TextStyle(color: Colors.white38, fontSize: 12));
     }
     final hits = (scan['hits'] as List? ?? []);

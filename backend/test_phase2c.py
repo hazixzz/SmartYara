@@ -143,7 +143,7 @@ def test_ti_provider_down_and_no_key():
     assert v["verdict"] == "unknown" and v["checked"] is False
     assert any("no ABUSECH_AUTH_KEY" in n for n in v["notes"])
     off = run(ti.lookup_strings(["off.top"], cfg(enabled=False)))
-    assert "TI_ENABLED=false" in off["off.top"]["notes"][0]
+    assert "turned off on this server" in off["off.top"]["notes"][0]
 
 def _otx_and_errors(request: httpx.Request) -> httpx.Response:
     """OTX answers like the real API; abuse.ch rejects the key or rate-limits."""

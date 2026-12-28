@@ -388,7 +388,7 @@ async def lookup_strings(values: list[str], cfg: TIConfig, *, target_family: Opt
             continue
         if not cfg.enabled:
             out[value] = {"verdict": "unknown", "checked": False, "families": [], "sources": [],
-                          "notes": ["threat-intel lookups are off (TI_ENABLED=false)"]}
+                          "notes": ["threat-intel lookups are turned off on this server"]}
             continue
         for p in cfg.providers():
             jobs[(value, p)] = asyncio.ensure_future(
@@ -422,9 +422,9 @@ def providers_status(cfg: TIConfig) -> dict[str, str]:
     status = {}
     for p in PROVIDERS:
         if not cfg.enabled:
-            status[p] = "off (TI_ENABLED=false)"
+            status[p] = "off on this server"
         elif p == "virustotal" and not cfg.vt_enabled:
-            status[p] = "off (VT_ENABLED=false)"
+            status[p] = "off on this server"
         else:
             status[p] = "ready" if keys[p] else "skipped: no key"
     return status
