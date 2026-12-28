@@ -1099,6 +1099,8 @@ class _RuleReviewScreenState extends State<RuleReviewScreen> {
                 ),
               ]),
             )),
+        if (snap['lab_testing'] is Map && snap['lab_testing']['note'] != null)
+          noLabNote('${snap['lab_testing']['note']}'),
       ];
     }
     if (snap is Map) {

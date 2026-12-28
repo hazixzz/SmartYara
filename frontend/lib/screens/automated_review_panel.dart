@@ -27,6 +27,18 @@ const staticValidationName = 'Static validation';
 const kaliLabName = 'Environment 1: Kali analysis lab';
 const ubuntuSiemName = 'Environment 2: Ubuntu SIEM (Wazuh)';
 
+// The neutral line shown instead of the lab rows to a user who has no test
+// lab (the server sends the text). Information only: not a warning.
+Widget noLabNote(String text) => Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Icon(Icons.info_outline, color: Colors.white54, size: 14),
+        const SizedBox(width: 6),
+        Expanded(
+            child: Text(text, style: const TextStyle(color: Colors.white70, fontSize: 12))),
+      ]),
+    );
+
 class AutomatedReviewPanel extends StatelessWidget {
   final Map<String, dynamic>? validation;
   final String ruleText;
@@ -140,16 +152,21 @@ class AutomatedReviewPanel extends StatelessWidget {
             const SizedBox(height: 10),
             _environmentLine(staticValidationName, v['status'] as String?,
                 'inside SmartYARA: compile, lint, strength, clean files, threat intel'),
+            // The server decides per lab what this user sees (lab_view): a lab
+            // the user can't use and that has no result is left out.
             if (v['kali_lab'] != null) ...[
               const SizedBox(height: 6),
-              _kaliLabBox(Map<String, dynamic>.from(v['kali_lab'])),
-            ] else
-              _environmentLine(kaliLabName, null, _kaliLabReason(rows)),
+              _kaliLabBox(Map<String, dynamic>.from(v['kali_lab']), _labName(v, 'kali_lab'),
+                  _labUser(v)),
+            ] else if (_labShown(v, 'kali_lab'))
+              _environmentLine(_labName(v, 'kali_lab'), null, _kaliLabReason(rows)),
             if (v['ubuntu_siem'] != null) ...[
               const SizedBox(height: 6),
-              _siemBox(Map<String, dynamic>.from(v['ubuntu_siem'])),
-            ] else
-              _environmentLine(ubuntuSiemName, null, _rowReason(rows, 'ubuntu_siem')),
+              _siemBox(Map<String, dynamic>.from(v['ubuntu_siem']), _labName(v, 'ubuntu_siem'),
+                  _labUser(v)),
+            ] else if (_labShown(v, 'ubuntu_siem'))
+              _environmentLine(_labName(v, 'ubuntu_siem'), null, _rowReason(rows, 'ubuntu_siem')),
+            if (v['lab_view']?['note'] != null) noLabNote('${v['lab_view']['note']}'),
             const SizedBox(height: 10),
             ...rows.map(_row),
             if (rules.length > 1) ...[
@@ -200,6 +217,14 @@ class AutomatedReviewPanel extends StatelessWidget {
         ]),
       );
 
+  // lab_view from the server (null from an older server: show as before).
+  static Map<String, dynamic> _lab(Map<String, dynamic> v, String id) =>
+      Map<String, dynamic>.from(v['lab_view']?[id] ?? {});
+  static bool _labShown(Map<String, dynamic> v, String id) => _lab(v, id)['shown'] ?? true;
+  static bool _labUser(Map<String, dynamic> v) => v['lab_view']?['lab_user'] ?? true;
+  static String _labName(Map<String, dynamic> v, String id) =>
+      _lab(v, id)['name'] ?? (id == 'kali_lab' ? kaliLabName : ubuntuSiemName);
+
   // Why Environment 1 has no result: the checklist row says it (not run yet,
   // or not available on this server).
   static String _kaliLabReason(List<Map<String, dynamic>> rows) => _rowReason(rows, 'kali_lab');
@@ -211,7 +236,7 @@ class AutomatedReviewPanel extends StatelessWidget {
 
   // The latest Environment 2 (Ubuntu SIEM (Wazuh)) test of this exact rule
   // text: one line per harmless file dropped into the monitored folder.
-  Widget _siemBox(Map<String, dynamic> d) {
+  Widget _siemBox(Map<String, dynamic> d, String name, bool labUser) {
     final status = d['status'] as String?;
     final files = maps(d['files']);
     String kind(dynamic k) => '$k'.replaceAll('_', '-');
@@ -228,7 +253,10 @@ class AutomatedReviewPanel extends StatelessWidget {
           Icon(statusIcon(status), color: statusColor(status), size: 16),
           const SizedBox(width: 6),
           Expanded(
-            child: Text('$ubuntuSiemName — Wazuh alerts (level 12, group yara)',
+            child: Text(
+                labUser
+                    ? '$name — Wazuh alerts (level 12, group yara)'
+                    : '$name — alerts raised by harmless test files',
                 style: const TextStyle(
                     color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
           ),
@@ -270,7 +298,7 @@ class AutomatedReviewPanel extends StatelessWidget {
 
   // The latest Environment 1 (Kali analysis lab) test of this exact rule text,
   // on the labelled dataset.
-  Widget _kaliLabBox(Map<String, dynamic> d) {
+  Widget _kaliLabBox(Map<String, dynamic> d, String name, bool labUser) {
     final m = Map<String, dynamic>.from(d['metrics'] ?? {});
     String pct(dynamic x) => x == null ? '-' : '${((x as num) * 100).round()}%';
     String rate(dynamic x) => x == null ? '-' : '${((x as num) * 100).toStringAsFixed(2)}%';
@@ -292,7 +320,7 @@ class AutomatedReviewPanel extends StatelessWidget {
           const SizedBox(width: 6),
           Expanded(
             child: Text(
-                '$kaliLabName — labelled dataset: '
+                '$name — ${labUser ? 'labelled dataset' : 'labelled malware samples'}: '
                 '${d['dataset_family'] ?? d['family'] ?? 'no family'}',
                 style: const TextStyle(
                     color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
