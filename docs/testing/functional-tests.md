@@ -72,6 +72,61 @@ The same use cases were also exercised through the web app in a real browser
 export, Manage Users and View Audit Logs — 16 / 16 steps passed
 (`security-tests.md`, section 7.2).
 
+## Round 3: users without a test lab (28 December 2026)
+
+A change after round 2: a lab that the user can't use (lab off, or
+`LAB_ACCESS=admin` for an analyst) and that has no stored result is left out
+of the checklist. It no longer appears as a WARN row that needs a
+justification (README, "Users without a test lab").
+
+**The 30 functional tests, run again on the same test instance: 30 of 30
+passed.** Two values differ from the round 2 table above:
+
+| ID | Round 2 | Round 3 |
+|---|---|---|
+| FT-06 | 10 checklist rows | 8 checklist rows (the two lab rows are left out: the lab is off) |
+| FT-10 / FT-12 | WARN rows: name/meta, threat intel, Environment 1, Environment 2 | WARN rows: name/meta, threat intel; approval needed no lab justification |
+
+**Walkthrough in a real browser as a new analyst, lab off** (headless Chrome,
+script `browser_nolab.py`; results in `raw\browser-nolab\`, not in git): 7 of
+7 steps passed.
+
+| Step | Use case | Result |
+|---|---|---|
+| Sign up as a new analyst | FYP2 addition (self-registration) | Pass |
+| Log in | Login / Authenticate | Pass |
+| Upload a 2-page PDF report | Upload Threat Report (PDF: FYP2 addition) | Pass: Rule Review shown |
+| Review: no lab rows, one neutral note | Validate YARA Rule | Pass: 8 rows; "This rule has not been tested on real malware. Test it in your own environment before relying on it." shown as information, not a warning |
+| Approve | Approve Rule | Pass: only the 3 static WARN rows needed a justification |
+| Export `.yar` | Download / Export | Pass |
+| No Kali, Ubuntu, Wazuh or VM words on any screen | – | Pass: the text of every screen (sign up, dashboard, upload, review, approved, history) was checked |
+
+**The same review page as an admin with the lab on** (`--lab-on`, lab hosts
+left empty so nothing can connect): 3 of 3 passed. Both lab rows are shown,
+with their full names, as before. They read "Not available on this server"
+because no lab is configured on the test instance.
+
+Screenshots: `images/review-lab-off.png` and `images/review-lab-on.png`.
+
+Unit tests for this change: `backend/test_no_lab.py`, 14 tests. They cover the
+lab off, the lab on as admin, the lab on as analyst (admin-only and open to
+all), a decision per lab, and stored Malware sample test / SIEM test results
+with PASS, WARN and FAIL. Full backend suite: 323 tests pass.
+
+Wording that a new analyst may not understand, found in the walkthrough:
+
+- Fixed: setting names in messages. "threat-intel lookups are turned off
+  (TI_ENABLED=false)" now reads "…turned off on this server", the providers
+  line reads "off on this server", and "no clean-file corpus configured
+  (BENIGN_DIR)" now reads "no collection of clean files on this server".
+- Reported, not changed:
+  - Technical terms on Rule Review: "tier policy, no weak-only", "lint",
+    "FP risk", "Target: windows_pe", "not_applicable", "missing: target_type,
+    confidence", "no `wide` on $s0…", and the pipeline step names "NLP
+    Extract" and "LLM Generate".
+  - A bug, not wording: after approving, the dashboard still shows the rule as
+    Draft ("0 Approved Rules") until it is reloaded. History is correct.
+
 Not covered here (they need the lab VMs, switched off for these runs):
 running Environment 1 (Kali analysis lab) and Environment 2 (Ubuntu SIEM)
 tests. Those were exercised separately: `backend/test_phase3d.py`,

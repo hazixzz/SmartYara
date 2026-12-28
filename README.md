@@ -763,7 +763,9 @@ evidence · Correct file-type targeting & encoding · Tested in Environment 1: K
 The **Automated review** panel lists the three steps: Static validation (its
 status and version), Environment 1: Kali analysis lab (its latest result, or
 why there is none) and Environment 2: Ubuntu SIEM (Wazuh) (its latest
-result per test file, or why there is none).
+result per test file, or why there is none). Users who can't use a lab see
+the eight static rows, plus a lab row only when a result is stored (see
+[Users without a test lab](#users-without-a-test-lab)).
 
 The analyst stays in the loop: they tick **I reviewed the automated results**
 and press Approve. The server blocks approval if any row is FAIL, if the rule
@@ -877,7 +879,7 @@ deleted. The result is stored with environment `ubuntu-siem`:
 | Checklist row | When |
 |---|---|
 | PASS | the match file (and target-family real samples that match) alert; the near-miss, clean and other-family files don't |
-| WARN | not run yet, or the lab is unavailable |
+| WARN | not run yet, or the lab is unavailable (lab users only: for users without a lab the row is left out until a result exists) |
 | FAIL | an alert on a near-miss / clean / other-family file, or no alert although the direct scan matched |
 
 A passing test counts toward **high** confidence like Environment 1; a failed
@@ -908,11 +910,30 @@ generate, static validation, review, approve and export.
   unless their `can_use` is true. The server enforces
   the same rule: 403 when the lab is off or not for this user, 503 when it
   can't be reached. All are audited.
-- Without the lab, the checklist rows **Tested in Environment 1: Kali analysis lab**
-  and **Tested in Environment 2: Ubuntu SIEM (Wazuh)** are a warning: "Not available on this server — static validation only,
-  confidence capped at medium". Approval with a justification works as usual, and results
-  stored earlier still show.
 - New lab endpoints should call `require_lab()` (`main.py`) first.
+
+### Users without a test lab
+
+The server decides, separately for each lab and for each user, what the
+checklist shows (`validation/lab_view.py`). The web app only displays it.
+
+| The user… | The lab's checklist row |
+|---|---|
+| can use the lab (`LAB_ENABLED=true` and `LAB_ACCESS` includes them) | No change: **Tested in Environment 1: Kali analysis lab** / **Tested in Environment 2: Ubuntu SIEM (Wazuh)**, the same buttons and approval rules. A lab that is enabled but can't be reached right now still shows a WARN, "Not available on this server — static validation only, confidence capped at medium" |
+| can't use it, and the rule has no stored result for it | Left out of the checklist and the Automated review panel. It is not counted in the overall status and needs no justification |
+| can't use it, but a result is stored for this exact rule text | Shown under a plain name, **Malware sample test** or **SIEM test**. A FAIL still blocks approval and a WARN still needs a justification |
+
+When the malware sample test is left out, the panel shows one neutral line
+(information, not a warning): "This rule has not been tested on real malware.
+Test it in your own environment before relying on it." The approval snapshot
+and the `rule_approve` audit entry record `lab_testing`: whether lab testing
+was available to the approver, which labs weren't, and which rows were left
+out.
+
+Confidence is not raised because of this: **high** still needs a passing lab
+test. For users without a lab, explanations use plain words. Reasons such as
+"not tested in the Kali analysis lab or the Ubuntu SIEM yet" become "not tested
+on real malware", and no VM names appear anywhere.
 
 ---
 
@@ -1093,6 +1114,7 @@ python test_phase2c.py
 python test_phase3a.py
 python test_phase3d.py
 python test_lab_switch.py
+python test_no_lab.py
 python test_yara_includes.py
 python test_rename.py
 python test_phase3b.py
@@ -1100,6 +1122,8 @@ python test_phase3b.py
 
 `test_phase3d.py`, `test_lab_switch.py` and `test_phase3b.py` mock SSH, Kali
 and the Wazuh indexer: they never touch a sample or a lab VM.
+`test_no_lab.py` covers users without a lab (lab off, lab on as admin, lab
+on as analyst, stored PASS / WARN / FAIL results); nothing in it can connect.
 
 `test_phase2b.py` uses a fake Ollama and a tiny fake knowledge base, so it
 needs neither Ollama nor `rag/kb.sqlite`. `test_phase2c.py` uses mocked

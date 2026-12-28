@@ -40,7 +40,7 @@ Features outside this list are labelled **FYP2 addition** (functional tests:
 | Malicious file upload | ST-04, ST-09; `test_pdf_upload.py` (isolated PDF parsing) | Tested |
 | Prompt injection | ST-10 | Tested: instruction-like text is flagged, audited and neutralised; with the template generator (no LLM in this test run) |
 | Manipulating the LLM to produce bad logic | ST-10 (partly) | **Not tested against a real LLM in this round** (Gemini was off to save quota). The checks that catch bad logic (condition strength, no `condition: true`, weak-only strings, grounding) are covered by the automated suite (`test_phase3a.py`), not by these manual tests |
-| Bypassing the validation engine | FT-08, FT-11, FT-12, FT-15 | Partly tested here: a rule that doesn't compile is refused, approval needs the review tick and a justification per WARN row, a draft can't be exported. "Approve a rule that has a FAIL row" is covered only by the automated suite (`test_phase3a.py`) |
+| Bypassing the validation engine | FT-08, FT-11, FT-12, FT-15 | Partly tested here: a rule that doesn't compile is refused, approval needs the review tick and a justification per WARN row, a draft can't be exported. "Approve a rule that has a FAIL row" is covered only by the automated suite (`test_phase3a.py`, and `test_no_lab.py` for a stored lab FAIL seen by a user without a lab) |
 | Tampering during edit | ST-06 (PUT another user's rule), FT-08, FT-14 | Tested: another user's rule can't be edited (404), an edit that doesn't compile is refused, editing an approved rule sends it back to draft |
 | Forging approval | ST-06 (approve another user's rule), ST-07 (forged tokens), FT-11 | Tested: approving another user's rule → 404, forged admin token → 401, approval without the review tick → 400 |
 | Intercepting or exfiltrating rules | ST-06 (export another user's rule), ST-11 (CORS) | Partly tested: export of another user's rule → 404, foreign origins get no CORS grant. Network interception is **not tested** (plain HTTP on localhost); HTTPS is to be done at hosting (L4) |
@@ -276,3 +276,17 @@ buttons and fields by their labels.
   needed by Flutter web, documented.
 - Bandit Medium / Low findings — false positives or evaluation-only code
   (section 4.5).
+
+### 7.4 After round 2: users without a test lab (28 December 2026)
+
+A lab that the user can't use and that has no stored result is now left out
+of the checklist (README, "Users without a test lab"). The decision is made
+on the server, per lab and per user. Approval uses the same view, so the web
+app can't drop a row that the server still counts. A stored lab FAIL still
+blocks approval and a stored WARN still needs a justification, whoever
+approves (`backend/test_no_lab.py`, 14 tests). The approval snapshot and
+the `rule_approve` audit entry record that lab testing was not available.
+Confidence is unchanged: **high** still needs a passing lab test. The 30
+functional tests were run again: 30 of 30 passed (`functional-tests.md`,
+round 3). The scans and the 65 manual attack checks were not repeated for
+this change.
