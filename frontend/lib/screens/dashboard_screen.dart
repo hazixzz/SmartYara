@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
+import '../services/route_observer.dart';
 import '../screens/login_screen.dart';
 import '../screens/upload_screen.dart';
 import '../screens/rule_review_screen.dart';
@@ -14,7 +15,7 @@ class DashboardScreen extends StatefulWidget {
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen> {
+class _DashboardScreenState extends State<DashboardScreen> with RouteAware {
   Map<String, dynamic>? _stats;
   List<dynamic> _artifacts = [];
   bool _loading = true;
@@ -26,6 +27,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
     super.initState();
     _load();
   }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (route != null) routeObserver.subscribe(this, route);
+  }
+
+  @override
+  void dispose() {
+    routeObserver.unsubscribe(this);
+    super.dispose();
+  }
+
+  // Back on the dashboard from any screen (upload -> review -> approve ->
+  // back, history, admin pages): counts and statuses may have changed.
+  @override
+  void didPopNext() => _load();
 
   Future<void> _load() async {
     setState(() => _loading = true);
@@ -71,9 +90,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
-  void _openAdmin(Widget screen) async {
-    await Navigator.push(context, MaterialPageRoute(builder: (_) => screen));
-    _load();
+  void _openAdmin(Widget screen) {
+    Navigator.push(context, MaterialPageRoute(builder: (_) => screen));
   }
 
   Future<void> _logout() async {
@@ -115,7 +133,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
             onPressed: () async {
               await Navigator.push(context,
                   MaterialPageRoute(builder: (_) => const HistoryScreen()));
-              _load();
             },
             icon: const Icon(Icons.history, color: Color(0xFF00D4FF), size: 18),
             label: const Text('History',
@@ -179,7 +196,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
         onPressed: () async {
           await Navigator.push(context,
               MaterialPageRoute(builder: (_) => const UploadScreen()));
-          _load();
         },
         backgroundColor: const Color(0xFF00D4FF),
         foregroundColor: const Color(0xFF0D1B2A),
@@ -339,7 +355,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     builder: (_) =>
                         RuleReviewScreen(artifactId: a['id'],
                             filename: a['filename'])));
-            _load();   // status or version may have changed
           },
           icon: const Icon(Icons.code, size: 16),
           label: const Text('View Rule'),

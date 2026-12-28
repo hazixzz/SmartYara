@@ -3,6 +3,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'screens/login_screen.dart';
 import 'screens/dashboard_screen.dart';
+import 'services/route_observer.dart';
 
 void main() {
   runApp(const SmartYARAApp());
@@ -27,6 +28,7 @@ class SmartYARAApp extends StatelessWidget {
         textTheme: GoogleFonts.interTextTheme(ThemeData.dark().textTheme),
         useMaterial3: true,
       ),
+      navigatorObservers: [routeObserver],
       home: const AuthGate(),
     );
   }
