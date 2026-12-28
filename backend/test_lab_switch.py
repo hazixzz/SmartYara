@@ -214,8 +214,9 @@ UNAVAILABLE = ("Not available on this server — static validation only, "
 def test_checklist_row_says_not_available():
     setup_lab("false")
     rid = new_rule()
-    row = kali_lab_row(rid)
-    assert row["status"] == "warn" and row["reason"] == UNAVAILABLE
+    # lab off and no result: the row is left out (validation/lab_view.py)
+    rows = client.get(f"/rules/{rid}/validation", headers=A).json()["checklist"]
+    assert "kali_lab" not in {r["id"] for r in rows}
     setup_lab("true", "all")                # lab on, nothing known against it
     assert "not run yet" in kali_lab_row(rid)["reason"] and SSH == []
     ANSWER["now"] = TIMEOUT
@@ -248,15 +249,15 @@ def test_revalidate_and_approval_work_with_the_lab_off():
     assert v.status_code == 200
     warn = {r["id"]: "Checked by hand; acceptable here." for r in v.json()["checklist"]
             if r["status"] == "warn"}
-    assert "kali_lab" in warn
-    without = {k: t for k, t in warn.items() if k != "kali_lab"}
-    r = client.post(f"/rules/{rid}/approve", headers=A,
-                    json={"reviewed": True, "justifications": without})
-    assert r.status_code == 400 and "Tested in Environment 1: Kali analysis lab" in r.json()["detail"]
+    # no lab: the lab rows are not warnings and need no justification
+    assert "kali_lab" not in warn and "ubuntu_siem" not in warn
     r = client.post(f"/rules/{rid}/approve", headers=A,
                     json={"reviewed": True, "justifications": warn})
     assert r.status_code == 200, r.text
-    assert audits("rule_approve")[-1]["warnings"]["kali_lab"] == UNAVAILABLE
+    logged = audits("rule_approve")[-1]
+    assert "kali_lab" not in logged["warnings"]
+    assert logged["lab_testing"]["available"] is False
+    assert logged["lab_testing"]["rows_left_out"] == ["kali_lab", "ubuntu_siem"]
 
 def test_confidence_is_never_high_without_a_lab_pass():
     setup_lab("false")

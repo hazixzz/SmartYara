@@ -115,6 +115,18 @@ def make_old(rid: int):
     conn.commit()
     conn.close()
 
+def lab_user(fn):
+    """Run a test as a lab user (lab on, open to all): the lab rows are shown
+    with their full names. Nothing connects: the lab is never checked here."""
+    def run():
+        os.environ["LAB_ENABLED"], os.environ["LAB_ACCESS"] = "true", "all"
+        try:
+            fn()
+        finally:
+            os.environ["LAB_ENABLED"], os.environ["LAB_ACCESS"] = "false", "admin"
+    run.__name__ = fn.__name__
+    return run
+
 # ── names ────────────────────────────────────────────────────────────────────
 def test_environment_names():
     assert envs.NAMES == {"static": "Static validation",
@@ -153,6 +165,7 @@ def test_migration_converts_old_values_and_running_it_twice_is_safe():
     assert conn.execute("SELECT * FROM audit_logs ORDER BY id").fetchall() == audit_before
     conn.close()
 
+@lab_user
 def test_rows_under_old_names_are_read_with_new_names():
     up = new_rule()
     rid = up["rule_id"]
@@ -197,6 +210,7 @@ def test_environment_query_accepts_the_deprecated_names():
     r = client.post(f"/rules/{rid}/validate?environment=wazuh", headers=A)
     assert r.status_code == 400 and "static or kali-lab" in r.json()["detail"]
 
+@lab_user
 def test_approval_accepts_the_deprecated_row_ids():
     rid = new_rule()["rule_id"]
     rows = client.get(f"/rules/{rid}/validation", headers=A).json()["checklist"]

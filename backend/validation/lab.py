@@ -44,6 +44,14 @@ def denied_reason(user: dict) -> Optional[str]:
         return MSG_NOT_ALLOWED
     return None
 
+def can_use(user: dict, env: str) -> bool:
+    """May this user use this test environment ("kali-lab" | "ubuntu-siem")?
+    Asked per environment; today both follow LAB_ENABLED and LAB_ACCESS.
+    Never connects (an enabled but unreachable lab still counts as usable)."""
+    if env not in _states:
+        return False
+    return denied_reason(user) is None
+
 def category(error: Exception) -> str:
     """A lab error as a short generic reason, without any host or path."""
     from validation import kali

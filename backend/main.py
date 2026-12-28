@@ -26,7 +26,7 @@ from intel.classify import TI_KINDS, classify_string
 from intel.ti import TI_CACHE_SCHEMA, TIConfig, lookup_strings, providers_status
 from validation.benign_scan import BENIGN_CACHE_SCHEMA, BenignCorpus
 from validation import environments as envs, kali, lab, sample_scan, static_validation
-from validation import ubuntu_siem
+from validation import ubuntu_siem, lab_view
 from log_safety import install as install_log_filter, log_line, mask_values
 from upload_check import NOT_A_PDF_MESSAGE, REJECT_MESSAGE, detect_binary_type, is_pdf
 import pdf_text
@@ -1677,9 +1677,22 @@ def store_kali_lab_test(conn, rule, result: dict, user_id: Optional[int]) -> int
          rule_hash(rule["rule_text"]), utc_now(), user_id))
     return cur.lastrowid
 
-def latest_validation(conn, rule) -> Optional[dict]:
+def lab_rows_usable(user) -> dict:
+    """{checklist row id: may this user use that lab}, decided per lab."""
+    return {rid: lab.can_use(user, env) for rid, env in lab_view.ROW_ENVS.items()}
+
+def latest_validation(conn, rule, user=None) -> Optional[dict]:
     """The newest static validation of the rule, with "stale": True when the
-    rule changed after it (then it must be re-validated before approval)."""
+    rule changed after it (then it must be re-validated before approval).
+    user: whose view it is. A lab this user can't use and that has no stored
+    result for this rule text is left out of the checklist (validation/lab_view.py);
+    approval uses the same view."""
+    out = _latest_validation(conn, rule)
+    if out is None or user is None:
+        return out
+    return lab_view.apply(out, lab_rows_usable(user), static_validation.checklist_status)
+
+def _latest_validation(conn, rule) -> Optional[dict]:
     names = _env_names(envs.STATIC)
     row = conn.execute("SELECT v.*, u.username AS created_by_name FROM rule_validations v "
                        "LEFT JOIN users u ON u.id = v.created_by "
@@ -2004,7 +2017,7 @@ def get_rule(artifact_id: int, user=Depends(get_current_user)):
         "SELECT id, filename, filehash, uploaded, injection_suspected, injection_matches, "
         "nlp_entities, nlp_mode, source_type, pdf_pages "
         "FROM artifacts WHERE id=? AND user_id=?", (artifact_id, user["id"])).fetchone()
-    validation = latest_validation(conn, rule) if rule else None
+    validation = latest_validation(conn, rule, user) if rule else None
     conn.close()
     if not rule or not artifact:
         raise HTTPException(status_code=404, detail="No rule found")
@@ -2013,6 +2026,14 @@ def get_rule(artifact_id: int, user=Depends(get_current_user)):
     if rule["checklist"] and rule["checklist"].get("rows"):
         # an approval snapshot taken before the rename: show today's row names
         rule["checklist"]["rows"] = envs.normalize_rows(rule["checklist"]["rows"])
+    usable = lab_rows_usable(user)
+    if not all(usable.values()):
+        # plain words, no VM names, for a user without a lab
+        if rule["checklist"] and rule["checklist"].get("rows"):
+            rule["checklist"]["rows"] = lab_view.plain_snapshot_rows(
+                rule["checklist"]["rows"], usable)
+        rule["confidence_reason"] = lab_view.plain(rule.get("confidence_reason"))
+        rule["fp_risk_reason"] = lab_view.plain(rule.get("fp_risk_reason"))
     for key in ("rag_sources", "attack_techniques", "observed_behaviours"):
         rule[key] = json.loads(rule[key]) if rule.get(key) else []
     artifact = dict(artifact)
@@ -2069,7 +2090,18 @@ def _validation_response(v: Optional[dict]) -> Optional[dict]:
             "status": v["status"], "stale": v["stale"], "created": v["created"],
             "created_by": v.get("created_by_name"), "checklist": v["checklist"],
             "checklist_status": v["checklist_status"], "report": v["report"],
-            "kali_lab": v.get("kali_lab"), "ubuntu_siem": v.get("ubuntu_siem")}
+            "kali_lab": v.get("kali_lab"), "ubuntu_siem": v.get("ubuntu_siem"),
+            "lab_view": v.get("lab_view")}
+
+def _lab_testing_record(validation: dict) -> dict:
+    """For the approval snapshot and the audit log: which labs this approver
+    could use, and which rows were left out because lab testing was not
+    available to them."""
+    view = validation.get("lab_view") or {}
+    return {"available": bool(view.get("lab_user", True)),
+            "not_available": [rid for rid in lab_view.ROW_ENVS
+                              if not (view.get(rid) or {}).get("can_use", True)],
+            "rows_left_out": view.get("hidden") or [], "note": view.get("note")}
 
 def _owned_rule(conn, rule_id: int, user) -> sqlite3.Row:
     """The rule if it belongs to the current user; otherwise 404 (not 403),
@@ -2242,7 +2274,7 @@ def approve_rule(rule_id: int, req: ApproveRequest, request: Request,
         raise HTTPException(status_code=400,
                             detail=f"Cannot approve a rule that does not compile: {msg}")
     # everything below is checked on the server; the UI's state is never trusted
-    validation = latest_validation(conn, rule)
+    validation = latest_validation(conn, rule, user)
     if not validation or validation["stale"]:
         conn.close()
         raise HTTPException(status_code=409,
@@ -2285,7 +2317,8 @@ def approve_rule(rule_id: int, req: ApproveRequest, request: Request,
                 "confidence": validation["report"]["confidence"],
                 "rows": [{"id": r["id"], "label": r["label"], "status": r["status"],
                           "reason": r["reason"], "justification": justifications.get(r["id"])}
-                         for r in rows]}
+                         for r in rows],
+                "lab_testing": _lab_testing_record(validation)}
     conn.execute(
         "UPDATE yara_rules SET status='approved', approved_by=?, approved_at=?, checklist=?, "
         "approved_validation_id=? WHERE id=?",
@@ -2296,7 +2329,8 @@ def approve_rule(rule_id: int, req: ApproveRequest, request: Request,
                    "approved_at": approved_at, "validation_id": validation["id"],
                    "validation_status": validation["status"],
                    "warnings": {r["id"]: r["reason"] for r in rows if r["status"] == "warn"},
-                   "justifications": justifications})
+                   "justifications": justifications,
+                   "lab_testing": _lab_testing_record(validation)})
     conn.commit()
     result = _rule_summary(conn, rule_id)
     conn.close()
@@ -2308,7 +2342,7 @@ def get_rule_validation(rule_id: int, user=Depends(get_current_user)):
     (stale: the rule changed since; re-validate before approving)."""
     conn = get_db()
     rule = _owned_rule(conn, rule_id, user)
-    validation = latest_validation(conn, rule)
+    validation = latest_validation(conn, rule, user)
     conn.close()
     if not validation:
         raise HTTPException(status_code=404, detail="Not validated yet")
@@ -2372,7 +2406,7 @@ async def validate_rule(rule_id: int, request: Request,
                    "failed": [c["id"] for c in v["report"]["checks"] if c["status"] == "fail"]})
     conn.commit()
     rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
-    validation = latest_validation(conn, rule)
+    validation = latest_validation(conn, rule, user)
     conn.close()
     return _validation_response(validation)
 
@@ -2423,7 +2457,7 @@ async def _validate_in_kali_lab(rule, request: Request, user, family: Optional[s
     await refresh_rule_intel(rule["id"], "cache", validate_as=user["id"])
     conn = get_db()
     fresh = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule["id"],)).fetchone()
-    validation = latest_validation(conn, fresh)
+    validation = latest_validation(conn, fresh, user)
     conn.close()
     return _validation_response(validation)
 
@@ -2481,11 +2515,11 @@ async def deploy_rule(rule_id: int, request: Request, user=Depends(get_current_u
     await refresh_rule_intel(rule_id, "cache", validate_as=user["id"])
     conn = get_db()
     fresh = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
-    validation = latest_validation(conn, fresh)
+    validation = latest_validation(conn, fresh, user)
     conn.close()
     return _validation_response(validation)
 
-def _intel_response(rule) -> dict:
+def _intel_response(rule, user=None) -> dict:
     """Everything the Strength panel shows, from the stored columns."""
     def load(col, default):
         try:
@@ -2494,6 +2528,9 @@ def _intel_response(rule) -> dict:
             return default
     family = load("target_family_evidence", {})
     details = load("string_intel", {})
+    # plain words (no VM names) for a user without a lab
+    words = (lab_view.plain if user is not None and not all(lab_rows_usable(user).values())
+             else (lambda s: s))
     return {
         "rule_id": rule["id"],
         "status": rule["intel_status"] or "not_analysed",
@@ -2502,8 +2539,8 @@ def _intel_response(rule) -> dict:
                           "conflict": family.get("conflict"),
                           "attack_software": details.get("family_software")},
         "target_type": rule["target_type"], "target_type_reason": rule["target_type_reason"],
-        "confidence": rule["confidence"], "confidence_reason": rule["confidence_reason"],
-        "fp_risk": rule["fp_risk"], "fp_risk_reason": rule["fp_risk_reason"],
+        "confidence": rule["confidence"], "confidence_reason": words(rule["confidence_reason"]),
+        "fp_risk": rule["fp_risk"], "fp_risk_reason": words(rule["fp_risk_reason"]),
         "fp_risk_basis": rule["fp_risk_basis"] or "estimated",
         "fp_risk_label": sample_scan.fp_risk_label(rule["fp_risk"], rule["fp_risk_basis"]),
         "suggested_iocs": None,
@@ -2524,7 +2561,7 @@ async def get_rule_intel(rule_id: int, user=Depends(get_current_user)):
     rule = _owned_rule(conn, rule_id, user)
     _, artifact_text = _rule_context(conn, rule_id) if enrich.enabled() else (None, "")
     conn.close()
-    resp = _intel_response(rule)
+    resp = _intel_response(rule, user)
     # TI_ENRICH (default off): extra family IOCs, shown only, never added to the rule
     resp["suggested_iocs"] = await enrich.family_suggestions(
         rule["target_family"], artifact_text, key=TI_CONFIG.abusech_key,
@@ -2548,7 +2585,7 @@ async def refresh_intel(rule_id: int, request: Request, user=Depends(get_current
     conn.commit()
     rule = conn.execute("SELECT * FROM yara_rules WHERE id=?", (rule_id,)).fetchone()
     conn.close()
-    return _intel_response(rule)
+    return _intel_response(rule, user)
 
 _FP_META = re.compile(r'^(\s*fp_risk\s*=\s*)"[^"\n]*"', re.M)
 

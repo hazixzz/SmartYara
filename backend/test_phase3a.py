@@ -605,7 +605,9 @@ def test_static_validation_runs_after_generation_and_after_edit():
     assert up["validation_status"] in ("pass", "warn")
     assert validations(rid) == [(1, "static", up["validation_status"])]
     v = client.get(f"/rules/{rid}/validation", headers=A).json()
-    assert v["version"] == 1 and v["stale"] is False and len(v["checklist"]) == 10
+    # the lab is off here: the two lab rows (no stored result) are left out
+    assert v["version"] == 1 and v["stale"] is False and len(v["checklist"]) == 8
+    assert v["lab_view"]["hidden"] == ["kali_lab", "ubuntu_siem"]
     rule = client.get(f"/artifacts/{up['artifact_id']}/rule", headers=A).json()
     assert rule["validation"]["id"] == v["id"]
     edited = client.get(f"/rules/{rid}/versions/1", headers=A).json()["rule_text"].replace(
@@ -634,9 +636,17 @@ def test_approval_blocked_on_fail():
     assert "Condition strength" in r.json()["detail"]
 
 def test_warn_needs_justification_and_it_is_audited():
+    # a lab user (lab on, open to all): the lab rows are there and warn until run
+    os.environ["LAB_ENABLED"], os.environ["LAB_ACCESS"] = "true", "all"
+    try:
+        _warn_needs_justification_and_it_is_audited()
+    finally:
+        os.environ["LAB_ENABLED"], os.environ["LAB_ACCESS"] = "false", "admin"
+
+def _warn_needs_justification_and_it_is_audited():
     rid = upload()["rule_id"]
     warn_rows = justifications(rid)
-    assert "ubuntu_siem" in warn_rows     # the lab row always warns until Phase 3B
+    assert "ubuntu_siem" in warn_rows     # the lab row warns until it is run
     r = client.post(f"/rules/{rid}/approve", headers=A, json={"reviewed": True})
     assert r.status_code == 400 and "Justify" in r.json()["detail"]
     short = {k: "too short" for k in warn_rows}
