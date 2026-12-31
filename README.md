@@ -865,6 +865,8 @@ changed file runs the YARA active response with every SmartYARA rule, and a
 match becomes a **level-12 alert in group `yara`** with the rule name, file
 path, agent and SHA-256. Setup, verify and undo: [siem/SETUP.md](siem/SETUP.md);
 architecture and demo script: [docs/siem-architecture.md](docs/siem-architecture.md).
+An optional Windows 11 endpoint raises the same alerts:
+[siem/windows/GUIDE.md](siem/windows/GUIDE.md).
 
 **Deploy to Ubuntu SIEM** (Rule Review, approved rules only, hidden when the
 lab can't be used) calls `POST /rules/{id}/deploy`: the rule is compiled with
@@ -1105,6 +1107,7 @@ python test_phase2d.py
 python test_pdf_upload.py
 python test_fixes_2d.py
 python test_siem_helper.py
+python test_windows_endpoint.py
 python test_security_fixes.py
 python test_phase1.py
 python test_phase2a.py

@@ -132,6 +132,9 @@ def test_tampered_ossec_conf_is_refused():
     assert not accepted("blocks", o.replace("<executable>yara.sh</executable>",
                                             "<executable>evil.sh</executable>"), ORIG_CONF, pins)
     assert not accepted("blocks", o.replace("100300,100301", "100300,100301,550"), ORIG_CONF, pins)
+    assert not accepted("blocks", o.replace("<executable>yara.bat</executable>",
+                                            "<executable>evil.bat</executable>"), ORIG_CONF, pins)
+    assert not accepted("blocks", o.replace("100303,100304", "100303,100304,554"), ORIG_CONF, pins)
     # a block missing, duplicated, or the blocks in the wrong order
     blocks = apply._BLOCK_RE.findall(o)
     assert not accepted("blocks", o.replace(blocks[0], "", 1), ORIG_CONF, pins)

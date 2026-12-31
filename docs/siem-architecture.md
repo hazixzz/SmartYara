@@ -16,6 +16,7 @@ An "environment" is always a test VM.
 |---|---|---|
 | Windows host | host-only adapter on `192.168.150.0/24` | Runs the SmartYARA backend (FastAPI + SQLite) and the Flutter web app; reaches the VMs only by SSH (key-only, BatchMode) |
 | Ubuntu 26.04 VM | `192.168.150.10` | **Environment 2: Ubuntu SIEM (Wazuh)**: Wazuh 4.14.11 all-in-one (manager, indexer, dashboard), YARA 4.5.5; monitors itself as agent `000`; no internet |
+| Windows 11 VM `Employee-PC` (optional) | `192.168.150.40` (planned) | A Wazuh agent (4.14.11) with YARA 4.5.5; watches only `C:\yara-test`; harmless files only. Setup: `siem/windows/GUIDE.md` |
 | Kali VM (optional) | `192.168.150.30` | **Environment 1: Kali analysis lab**; for Environment 2 only the optional source of real samples |
 
 Every SSH call checks first that the host is an IP inside `LAB_SUBNET`, and
@@ -63,6 +64,15 @@ Optional real samples (`siem/siem_test.py --real-samples N`): Kali copies a
 password zip **directly to the Ubuntu VM** (lab-only key on Kali, never through
 the Windows host). The VM extracts it only into `/var/yara-test/`, it is
 never executed, and it is deleted right after.
+
+## Windows endpoint (optional)
+
+Same chain on an employee's computer: file in `C:\yara-test` → FIM alert
+100304/100303 (level 7) → the manager tells that agent to run `yara.bat`
+(`yara_windows`) → `smartyara-scan.ps1` reads the file and scans it with the
+exported rule → the same log line as on Ubuntu → the same decoder and rule
+**108001** (level 12). The rule is copied to the VM by hand
+(`siem/windows/export_rule.py`); the web app deploys to the Ubuntu manager only.
 
 ## Diagrams to draw (for the report)
 
@@ -174,5 +184,7 @@ files.
 | Checklist row, confidence | `backend/validation/static_validation.py`, `backend/intel/confidence.py` |
 | Command line | `siem/deploy_rules.py`, `siem/siem_test.py`, `siem/import_env1_rule.py` |
 | UI | `frontend/lib/screens/automated_review_panel.dart`, `rule_review_screen.dart` |
+| Windows endpoint: setup, scan script, rule export, demo files | `siem/windows/` (guide: `siem/windows/GUIDE.md`) |
+| Tests of the Windows kit and its Wazuh rules | `backend/test_windows_endpoint.py` |
 | Tests (SSH and indexer mocked) | `backend/test_phase3b.py` |
 | Tests of the helper's pinned configuration (genuine and tampered files) | `backend/test_siem_helper.py` |

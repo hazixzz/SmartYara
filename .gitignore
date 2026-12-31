@@ -45,3 +45,7 @@ backend/eval/nlp_gold/private/
 backend/eval/nlp_eval/out/private/
 backend/eval/nlp_eval/out/*.log
 backend/eval/nlp_gold/heldout/private/
+
+# Windows endpoint kit: the exported rule and the demo files are made locally
+siem/windows/kit/rules/
+siem/windows/kit/demo-files/

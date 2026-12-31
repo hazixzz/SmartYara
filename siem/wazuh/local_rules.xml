@@ -15,6 +15,23 @@
   </rule>
 </group>
 
+<!-- Windows endpoint (siem/windows/): only the folder yara-test on C:. In a
+     Wazuh regex a backslash is written twice; matching ignores case (the
+     Windows agent reports paths in lower case). -->
+<group name="syscheck,smartyara,">
+  <rule id="100303" level="7">
+    <if_sid>550</if_sid>
+    <field name="file">C:\\yara-test\\</field>
+    <description>SmartYARA: file modified in C:\yara-test</description>
+  </rule>
+
+  <rule id="100304" level="7">
+    <if_sid>554</if_sid>
+    <field name="file">C:\\yara-test\\</field>
+    <description>SmartYARA: file added to C:\yara-test</description>
+  </rule>
+</group>
+
 <group name="yara,smartyara,">
   <rule id="108000" level="0">
     <decoded_as>yara_decoder</decoded_as>

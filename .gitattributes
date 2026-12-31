@@ -1,3 +1,6 @@
 # files that run on the Linux lab VMs must keep LF line endings
 siem/wazuh/* text eol=lf
 *.sh text eol=lf
+# files that run on the Windows endpoint
+siem/windows/kit/*.bat text eol=crlf
+siem/windows/kit/*.ps1 text eol=crlf

@@ -15,12 +15,14 @@ the hashes, writes them into siem/wazuh/smartyara-siem and prints the
 helper's own SHA-256 to compare after copying it to the VM.
 
 Follows Wazuh's proof of concept "Detecting malware using YARA integration"
-(Linux endpoint): https://documentation.wazuh.com/current/proof-of-concept-guide/
+(Linux and Windows endpoints): https://documentation.wazuh.com/current/proof-of-concept-guide/
 detect-malware-yara-integration.html. What it installs (see siem/SETUP.md):
   - /var/ossec/active-response/bin/yara.sh             (siem/wazuh/yara.sh)
   - local_decoder.xml / local_rules.xml blocks          (siem/wazuh/*.xml)
   - ossec.conf: FIM realtime on /var/yara-test, the yara_linux <command> and
-    its <active-response> on rules 100300/100301
+    its <active-response> on rules 100300/100301; the yara_windows <command>
+    (yara.bat, which exists only on the Windows endpoint, siem/windows/) and
+    its <active-response> on rules 100303/100304
 All root work goes through the helper /usr/local/sbin/smartyara-siem (sudoers:
 fixed subcommands only). Blocks sit between SMARTYARA BEGIN/END markers, so
 running it again replaces them instead of adding copies.
@@ -51,6 +53,19 @@ AR_BLOCK = """  <!-- SMARTYARA BEGIN: YARA active response (Wazuh YARA integrati
     <command>yara_linux</command>
     <location>local</location>
     <rules_id>100300,100301</rules_id>
+  </active-response>
+
+  <command>
+    <name>yara_windows</name>
+    <executable>yara.bat</executable>
+    <timeout_allowed>no</timeout_allowed>
+  </command>
+
+  <active-response>
+    <disabled>no</disabled>
+    <command>yara_windows</command>
+    <location>local</location>
+    <rules_id>100303,100304</rules_id>
   </active-response>
 {localfile}  <!-- SMARTYARA END -->
 """

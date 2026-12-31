@@ -6,6 +6,8 @@ becomes a Wazuh alert. The design follows Wazuh's official proof of concept,
 **"Detecting malware using YARA integration"** (Linux endpoint part):
 <https://documentation.wazuh.com/current/proof-of-concept-guide/detect-malware-yara-integration.html>
 
+Windows endpoint (optional, Windows 11 VM `Employee-PC`): [windows/GUIDE.md](windows/GUIDE.md).
+
 Architecture, data flow and the demo script: [../docs/siem-architecture.md](../docs/siem-architecture.md).
 
 ## The lab
@@ -26,7 +28,7 @@ Architecture, data flow and the demo script: [../docs/siem-architecture.md](../d
 | `wazuh/smartyara-siem.sudoers` | `/etc/sudoers.d/smartyara-siem` (0440) | Lets `haziq` run exactly those subcommands without a password. No `ALL` |
 | `wazuh/yara.sh` | `/var/ossec/active-response/bin/yara.sh` (root:wazuh 0750) | The active response: scans a new/changed file in `/var/yara-test/` with every rule in `/var/ossec/etc/yara/rules/smartyara/` |
 | `wazuh/local_decoder.xml` | block in `/var/ossec/etc/decoders/local_decoder.xml` | Decodes `wazuh-yara:` lines: `yara_rule`, `yara_scanned_file`, `yara_sha256` |
-| `wazuh/local_rules.xml` | block in `/var/ossec/etc/rules/local_rules.xml` | 100300/100301: FIM added/changed in `/var/yara-test/` (level 7); **108001: YARA match, level 12, group `yara`**; 108002: YARA error (level 5) |
+| `wazuh/local_rules.xml` | block in `/var/ossec/etc/rules/local_rules.xml` | 100300/100301: FIM changed/added in `/var/yara-test/` (level 7); 100303/100304: the same for `C:\yara-test` on the Windows endpoint; **108001: YARA match, level 12, group `yara`**; 108002: YARA error (level 5) |
 | `wazuh/apply.py` | – | Applies the configuration over SSH (`--dry-run`, `--verify`, `--undo`) |
 | `deploy_rules.py` | – | Deploys approved rules (from SmartYARA or a `.yar` file); `--dry-run`, `--remove`, `--list` |
 | `siem_test.py` | – | Drops harmless test files, reads the alerts, writes CSV + `summary.md` |
@@ -128,7 +130,9 @@ What it applied on the VM:
 1. `ossec.conf`, inside `<syscheck>`:
    `<directories realtime="yes" check_all="yes">/var/yara-test</directories>`
 2. `ossec.conf`: the `<command>` `yara_linux` (`yara.sh`, `timeout_allowed no`) and an
-   `<active-response>` with `location local` for rules `100300,100301`.
+   `<active-response>` with `location local` for rules `100300,100301`; the same
+   for `yara_windows` (`yara.bat`) and rules `100303,100304`. `local` means the
+   script runs on the computer that raised the alert, so Ubuntu never runs `yara.bat`.
    `active-responses.log` is already read by Wazuh by default, so no
    `<localfile>` was needed (the script adds one only if it is missing).
 3. The decoder and rules blocks above, between `<!-- SMARTYARA BEGIN ... -->`
